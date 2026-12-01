@@ -414,6 +414,82 @@ for (const mode of ['regular','anonymous'] as const) test(`a merchant version re
   }
 });
 
+test('a pending checkout version recovery keeps the newer explicit Company discovery', async t => {
+  const origin = 'https://shop.example';
+  const businessProfile = origin + '/.well-known/ucp';
+  const platform = 'https://platform.test/.well-known/ucp';
+  const endpoint = origin + '/ucp/v1';
+  const target = endpoint + '/checkout-sessions';
+  const version = '2026-08-25';
+  const f = await fixture(t, { autoConnect: true, ucpPlatformProfileUrl: platform });
+  const connect = () => f.execute('pap_connect', { domain: 'shop.example' });
+  let papVersion = '1.0';
+  let pauseBusinessProfile = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const refreshStarted = new Promise<void>(resolve => entered = resolve);
+  const refreshGate = new Promise<void>(resolve => release = resolve);
+  const sentVersions: string[] = [];
+  f.transport.override = (url, options) => {
+    if (url === origin + '/.well-known/poppy.json') return jsonResponse(url, {
+      protocol_version: papVersion, organization: { name: 'Shop', domain: 'shop.example' }, extensions: { ucp: [{ version: '1' }] },
+    });
+    if (url === businessProfile || url === platform) {
+      const profile = jsonResponse(url, { ucp: {
+        version, services: { 'dev.ucp.shopping': [{ version, transport: 'rest', ...(url === platform ? {} : { endpoint }) }] },
+        capabilities: { 'dev.ucp.shopping.checkout': [{ version }] }, payment_handlers: {},
+      } });
+      if (url === businessProfile && pauseBusinessProfile) {
+        pauseBusinessProfile = false;
+        assert.equal(options?.headers?.['poppy-session'], undefined);
+        entered();
+        return refreshGate.then(() => profile);
+      }
+      return profile;
+    }
+    if (url !== target) return undefined;
+    const headers = options?.headers ?? {};
+    assert.equal(options?.method, 'POST');
+    assert.equal(jwtParts(headers['poppy-session']!).payload.htu, target);
+    sentVersions.push(headers['poppy-version']!);
+    if (headers['poppy-version'] !== '0.4') return jsonResponse(url, { ucp: { version, status: 'error' },
+      messages: [{ type: 'error', code: 'version_unsupported' }] }, 400);
+    return jsonResponse(url, { id: 'draft', continue_url: origin + '/handoff/draft' }, 201);
+  };
+  f.policy.set('write', 'allow');
+  const { company } = value(await connect());
+  const sessions = async () => value(await f.manager.status()).sessions as Value[];
+  const original = (await sessions())[0]!;
+  const checkout = (value(await f.manager.operations()) as unknown as Value[]).find(item => item.operationId === 'create_checkout')!;
+  const enable = (sessionRef: string) => f.manager.manage({ action: 'operation/enable', operationRef: checkout.operationRef, sessionRef });
+  value(await enable(original.sessionRef));
+  const request = () => f.execute('pap_request', { operationRef: checkout.operationRef,
+    body: { line_items: [{ item: { id: 'catalog-variant' }, quantity: 1 }] }, idempotencyKey: '7a66afff-4d4a-4d28-9dfb-247e7e72f7f1' });
+
+  pauseBusinessProfile = true;
+  const rejected = request();
+  try {
+    await Promise.race([refreshStarted, rejected.then(() => { throw new Error('Checkout returned before its recovery reached discovery'); })]);
+    assert.deepEqual(sentVersions, ['1.0']);
+    papVersion = '0.4';
+    assert.equal(value(await connect()).company.companyRef, company.companyRef);
+    const replacement = (await sessions()).find(session => session.sessionRef !== original.sessionRef && !session.staleVersion)!;
+    assert(replacement);
+    value(await enable(replacement.sessionRef));
+    assert.deepEqual(sentVersions, ['1.0']);
+
+    release();
+    error(await rejected, 'version_unsupported');
+    assert.equal((await sessions()).find(session => session.sessionRef === replacement.sessionRef)?.staleVersion, undefined);
+    assert.deepEqual(sentVersions, ['1.0']);
+    assert.equal(value(await request()).status, 201);
+    assert.deepEqual(sentVersions, ['1.0', '0.4']);
+  } finally {
+    release();
+    await rejected;
+  }
+});
+
 test('PAP reconnect keeps an account-bound permission scoped to the original account', async t => {
   const f = await fixture(t,{mode:'account'});
   const {company,account,pending,operation:read,engine} = await accountConnection(f);

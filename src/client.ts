@@ -76,9 +76,14 @@ export class PapClient {
   private async discoverCompany(domain: string, expected?: Company): Promise<Company> {
     // Failed discovery never commits or erases a previous issuer.
     const discovered = await this.discovery.resolve(domain);
-    requirePap(!expected || discovered.domain === expected.domain && discovered.companyId === expected.companyId, 'namespace_changed');
     return this.store.transaction(state => {
-      const previous = expected ? this.company(state, expected.ref) :
+      if (expected) {
+        const current = this.company(state, expected.ref);
+        // An explicit discovery may have published a newer profile while this refresh was pending.
+        if (current.generation !== expected.generation) return current;
+        requirePap(discovered.domain === current.domain && discovered.companyId === current.companyId, 'namespace_changed');
+      }
+      const previous = expected ??
         Object.values(state.companies).find(x => x.domain === discovered.domain && x.companyId === discovered.companyId);
       if (previous) discovered.ref = previous.ref;
       discovered.generation = state.generation + 1;
