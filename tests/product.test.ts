@@ -263,14 +263,15 @@ test('negotiated Frontvia prepare uses exact owner consent under allow-all write
   assert.equal(f.transport.calls.filter(call => call.url.endsWith('/prepare')).length,1);
 });
 
-for (const mode of ['regular','anonymous'] as const) test(`a version change requires the owner to reauthorize a previously enabled ${mode} checkout`, async t => {
+for (const mode of ['regular','anonymous'] as const) test(`a merchant version rejection refreshes and requires owner reauthorization for a ${mode} checkout`, async t => {
   const platform = 'https://platform.test/.well-known/ucp', origin = 'https://shop.example';
+  const discovery = origin + '/.well-known/poppy.json';
   const endpoint = origin + '/ucp/v1', target = endpoint + '/checkout-sessions';
   const version = '2026-08-25';
   let papVersion = '1.0';
   let advertisesUcp = true;
   const f = await fixture(t, {autoConnect:true, ucpPlatformProfileUrl:platform});
-  const proofs: {version: string; sid: unknown; userId: unknown}[] = [];
+  const proofs: {version: string; sid: unknown; userId: unknown; rejected: boolean}[] = [];
   const body = {line_items:[{item:{id:'catalog-variant'},quantity:1}]};
   f.transport.override = (url, options) => {
     const path = new URL(url).pathname;
@@ -286,7 +287,7 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
     const headers = options?.headers ?? {};
     assert.equal(options?.method,'POST');
     assert.deepEqual(JSON.parse(options?.body ?? ''),body);
-    assert.equal(headers['poppy-version'],papVersion);
+    const sentVersion = headers['poppy-version']!;
     assert.equal(headers['poppy-extensions'],'"ucp";v="1"');
     assert.equal(headers['ucp-agent'],`profile="${platform}"`);
     assert.equal(headers.authorization,undefined);
@@ -296,7 +297,10 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
     assert(verifyCompact(compact,(delegation.payload.cnf as {jwk:typeof f.host.identity.jwk}).jwk));
     assert.equal(session.payload.htm,'POST');
     assert.equal(session.payload.htu,target);
-    proofs.push({version:papVersion,sid:session.payload.sid,userId:session.payload.sub});
+    const rejected = sentVersion !== papVersion;
+    proofs.push({version:sentVersion,sid:session.payload.sid,userId:session.payload.sub,rejected});
+    if (rejected) return jsonResponse(url, { ucp: { version, status: 'error' },
+      messages: [{ type: 'error', code: 'version_unsupported' }] }, 400);
     return jsonResponse(url,{id:'draft',continue_url:origin+'/handoff/draft'},201);
   };
   const connect = async () => value(await f.execute('pap_connect',{domain:'shop.example'}));
@@ -323,21 +327,38 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
   assert.equal(value(await request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f1')).status,201);
   assert.equal(proofs.length,1);
 
+  const engine = (f.service as unknown as {client:PapClient}).client;
+  assert((await engine.store.read()).companies[connected.company.companyRef]!.expiresAt > Date.now());
   papVersion = '0.4';
-  await connect();
-  const current = (value(await f.manager.status()).sessions as Value[]).find(item=>!item.staleVersion&&item.sessionRef!==earlierWithoutUcp?.sessionRef)!;
-  assert(current);
+  const callsBeforeRejection = f.transport.calls.length;
+  const staleRequestKey = '7a66afff-4d4a-4d28-9dfb-247e7e72f7f2';
+  const versionRejected = await request(staleRequestKey);
+  error(versionRejected,'operation_reauthorization_required');
+  if (!versionRejected.ok) {
+    assert.equal(versionRejected.error.businessRequest,'response_received');
+    assert.equal(versionRejected.error.httpStatus,400);
+  }
+  const failureCalls = f.transport.calls.slice(callsBeforeRejection);
+  assert.equal(failureCalls[0]?.url,target);
+  assert.equal(failureCalls[1]?.url,discovery);
+  assert.equal(failureCalls.filter(call=>call.url===target).length,1);
+  assert(failureCalls.slice(1).every(call=>!call.options?.headers?.['poppy-session'] && !call.options?.headers?.authorization));
+  assert.deepEqual(proofs[1],{...proofs[0],rejected:true});
   const stale = await operation();
   assert.equal(stale.operationRef,operationRef);
   assert.equal(stale.enabled,false);
   assert.equal(stale.unavailableReason,'operation_reauthorization_required');
   assert.equal(stale.reauthorization,undefined); // Only the owner Remote sees the replacement binding.
+  assert((value(await f.manager.status()).sessions as Value[]).find(item=>item.sessionRef===original.sessionRef)?.staleVersion);
+  const recovery = await f.manager.manage(mode === 'regular'
+    ? {action:'session/reconnect',sessionRef:original.sessionRef}
+    : {action:'session/connect',companyRef:connected.company.companyRef});
+  const current = value(recovery);
   const ownerCatalog = value(await f.manager.operations()) as unknown as Value[];
   assert.deepEqual(ownerCatalog.find(item=>item.operationRef===operationRef)?.reauthorization,
     mode === 'anonymous' ? {anonymousSessionRef:original.sessionRef,scopes:[]} : {sessionRef:current.sessionRef,scopes:[]});
-  const engine = (f.service as unknown as {client:PapClient}).client;
   assert(!publicOperations(await engine.store.read(),true).some(entry=>(entry as Value).operationRef===operationRef));
-  const rejected = await request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f2');
+  const rejected = await request(staleRequestKey);
   error(rejected,'operation_reauthorization_required');
   if (!rejected.ok) assert.equal(rejected.error.businessRequest,'not_sent');
   error(await enable(original.sessionRef),'operation_reauthorization_required');
@@ -356,10 +377,10 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
     error(await enable(earlierWithoutUcp.sessionRef),'operation_reauthorization_required');
     assert.equal((await engine.store.read()).product?.operations[operationRef]?.sessionRef,original.sessionRef);
     value(await f.manager.manage({action:'session/disconnect',sessionRef:original.sessionRef}));
-    error(await request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f2'),'operation_reauthorization_required');
+    error(await request(staleRequestKey),'operation_reauthorization_required');
   }
-  assert.equal(f.host.sessionCount,1);
-  assert.equal(f.transport.calls.filter(call=>call.url===target).length,1);
+  assert.equal(f.host.sessionCount,2);
+  assert.equal(f.transport.calls.filter(call=>call.url===target).length,2);
 
   if (mode === 'anonymous') {
     value(await restart(original.sessionRef));
@@ -377,19 +398,19 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
   }
   assert.equal((await operation()).unavailableReason,undefined);
   f.policy.set('write','ask');
-  const resumed = request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f2');
+  const resumed = request(staleRequestKey);
   await untilConsent(f);
-  assert.equal(proofs.length,1);
+  assert.equal(proofs.length,2);
   f.consent.approve();
   assert.deepEqual(value(await resumed),{status:201,body:{id:'draft',continue_url:origin+'/handoff/draft'}});
-  assert.deepEqual(proofs.map(proof=>proof.version),['1.0','0.4']);
-  assert.notEqual(proofs[0]?.sid,proofs[1]?.sid);
+  assert.deepEqual(proofs.map(proof=>[proof.version,proof.rejected]),[['1.0',false],['1.0',true],['0.4',false]]);
+  assert.notEqual(proofs[0]?.sid,proofs[2]?.sid);
   if (mode === 'anonymous') {
-    assert.notEqual(proofs[0]?.userId,proofs[1]?.userId);
+    assert.notEqual(proofs[0]?.userId,proofs[2]?.userId);
     value(await f.manager.manage({action:'operation/disable',operationRef}));
     error(await restart(original.sessionRef),'permission_denied');
   } else {
-    assert.equal(proofs[0]?.userId,proofs[1]?.userId);
+    assert.equal(proofs[0]?.userId,proofs[2]?.userId);
   }
 });
 

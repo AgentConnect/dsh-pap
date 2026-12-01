@@ -70,16 +70,21 @@ export class PapClient {
   close(): void { this.closed = true; for (const waiter of this.cooldownWaiters) waiter.controller.abort(new PapError('disconnected')); for (const active of this.abortedSessions.values()) for (const controller of active) controller.abort(); this.options.identityHost.dispose?.(); }
   async recover(): Promise<void> { await this.store.recover(); }
   async resolvePapCompany(domain: string): Promise<{ companyRef: string; companyId: string; name: string; authMode: Company['authMode']; scopes: string[]; ucpCapabilities?: string[]; ucpFulfillmentParents?: string[] }> {
+    const company = await this.discoverCompany(domain);
+    return { companyRef: company.ref, companyId: company.companyId, name: company.name, authMode: company.authMode, scopes: company.scopes, ...(company.ucp ? {ucpCapabilities:company.ucp.capabilities, ucpFulfillmentParents:company.ucp.fulfillmentParents} : {}) };
+  }
+  private async discoverCompany(domain: string, expected?: Company): Promise<Company> {
     // Failed discovery never commits or erases a previous issuer.
     const discovered = await this.discovery.resolve(domain);
-    const company = await this.store.transaction(state => {
-      const previous = Object.values(state.companies).find(x => x.domain === discovered.domain && x.companyId === discovered.companyId);
+    requirePap(!expected || discovered.domain === expected.domain && discovered.companyId === expected.companyId, 'namespace_changed');
+    return this.store.transaction(state => {
+      const previous = expected ? this.company(state, expected.ref) :
+        Object.values(state.companies).find(x => x.domain === discovered.domain && x.companyId === discovered.companyId);
       if (previous) discovered.ref = previous.ref;
       discovered.generation = state.generation + 1;
       state.companies[discovered.ref] = discovered;
       return discovered;
     });
-    return { companyRef: company.ref, companyId: company.companyId, name: company.name, authMode: company.authMode, scopes: company.scopes, ...(company.ucp ? {ucpCapabilities:company.ucp.capabilities, ucpFulfillmentParents:company.ucp.fulfillmentParents} : {}) };
   }
   async getOrCreatePapUser(companyRef: string, mode: 'regular' | 'anonymous' = 'regular', agent = false): Promise<{ subjectRef: string }> {
     requirePap(mode === 'regular' || mode === 'anonymous', 'permission_denied');
@@ -164,14 +169,14 @@ export class PapClient {
   private session(state: PapState, ref: string): Session {
     const session = state.sessions[ref]; requirePap(session?.connected, 'disconnected'); this.subject(state, session.subjectRef); return session;
   }
-  private async ensureCompanyFresh(subjectRef: string): Promise<void> {
+  private async ensureCompanyFresh(subjectRef: string, force = false): Promise<void> {
     const state = await this.store.read(); const subject = this.subject(state, subjectRef); const company = this.company(state, subject.companyRef);
-    if (company.expiresAt > this.clock()) return;
+    if (!force && company.expiresAt > this.clock()) return;
     const discoveryDomain=company.discoveryOrigin?new URL(company.discoveryOrigin).host:company.domain;
-    const existing = this.discoveryFlights.get(discoveryDomain); if (existing) return existing;
-    const flight = this.resolvePapCompany(discoveryDomain).then(result => { requirePap(result.companyId === company.companyId, 'namespace_changed'); });
-    this.discoveryFlights.set(discoveryDomain, flight);
-    try { await flight; } finally { if (this.discoveryFlights.get(discoveryDomain) === flight) this.discoveryFlights.delete(discoveryDomain); }
+    const existing = this.discoveryFlights.get(company.ref); if (existing) return existing;
+    const flight = this.discoverCompany(discoveryDomain, company).then(() => undefined);
+    this.discoveryFlights.set(company.ref, flight);
+    try { await flight; } finally { if (this.discoveryFlights.get(company.ref) === flight) this.discoveryFlights.delete(company.ref); }
   }
   private async lease(subject: Subject, purpose: 'pap_session' | 'pap_account', resource: string, destination?: string, requestedScopes: readonly string[] = []): Promise<PapSigningLease> {
     requirePap(!this.closed, 'disconnected');
@@ -393,7 +398,26 @@ export class PapClient {
       if (response.status >= 300 && response.status < 400) throw new PapError('redirect_blocked');
       if (response.status === 429) { const limited = await this.store.read(); throw cooldownError(limited, cooldownKey, this.clock()); }
       const failure = protocolFailure(response, company, route.resource, grant?.tokenType, route.channel); const error = failure.code;
-      if (error === 'version_unsupported') throw new PapError('version_unsupported');
+      if (error === 'version_unsupported') {
+        if (response.status !== 400) throw new PapError('version_unsupported');
+        // Refresh the public profile immediately, but leave rejected operations to the owner to reauthorize.
+        try { await this.ensureCompanyFresh(subject.ref, true); }
+        catch (failure) {
+          if (failure instanceof PapError && failure.code === 'namespace_changed') {
+            await this.store.transaction(current => {
+              const cached = current.companies[company.ref];
+              if (cached?.generation === company.generation) cached.expiresAt = 0;
+            });
+            throw failure;
+          }
+          throw new PapError('version_unsupported');
+        }
+        const current = await this.store.read();
+        const updated = this.company(current, subject.companyRef);
+        const stillBound = reference !== undefined && current.product?.operations[reference]?.sessionRef === sessionRef;
+        throw new PapError(stillBound && updated.protocolVersion !== session.protocolVersion
+          ? 'operation_reauthorization_required' : 'version_unsupported');
+      }
       if (error === 'session_ended') {
         if (retriedSession) throw new PapError('session_ended'); retriedSession = true;
         await this.store.transaction(current => { const value = this.session(current, sessionRef); requirePap(value.generation === session.generation, 'state_conflict'); value.sid = id('ses'); value.generation++; });
