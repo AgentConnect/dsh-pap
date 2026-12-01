@@ -13,7 +13,7 @@ import { FileSecretStore, syncDirectory } from './file-secrets.js';
 import { DeviceCallbackHandoff } from './callback-handoff.js';
 import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, identityReferenceSchema, managementRequestSchema, operationRequestSchema, type PapHostConsumer, type PapManagementRequest, type ProductResult, type PapRequestTrace } from './product-api.js';
 import { assertApproval, operationRef, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
-import { httpsUrl, id, sha256 } from './util.js';
+import { httpsUrl, id, matchesNegotiatedSession, sha256 } from './util.js';
 import { isUcpRead } from './ucp.js';
 import { strictJson } from './strict-json.js';
 import { CredentialHistory } from './credential-history.js';
@@ -542,7 +542,7 @@ export class PapService extends Service {
     const existing = state.product?.operations[input.operationRef];
     if (existing) assertApproval(state, input.operationRef, existing);
     const session = existing ? state.sessions[existing.sessionRef] : Object.values(state.sessions).find(value => value.connected && !value.accountSlot
-      && state.subjects[value.subjectRef]?.companyRef === company.ref && value.protocolVersion === company.protocolVersion && JSON.stringify(value.extensions ?? {}) === JSON.stringify(company.extensions ?? {}));
+      && state.subjects[value.subjectRef]?.companyRef === company.ref && matchesNegotiatedSession(value, company));
     requirePap(session?.connected, 'disconnected');
     const approval: ProductOperationApproval = existing ?? {companyRef:company.ref, method:route.method, template:route.template,
       resource:route.resource, sessionRef:session.ref, scopes:[], generation:state.generation};
@@ -640,7 +640,7 @@ export class PapService extends Service {
     // A disconnected session is an owner fence, not a connection failure to repair automatically.
     requirePap(!previous.length || previous.some(session => session.connected), 'disconnected');
     const selectedCompany = snapshot.companies[company.companyRef]!;
-    const session = previous.find(value => value.connected && value.protocolVersion === selectedCompany.protocolVersion && JSON.stringify(value.extensions ?? {}) === JSON.stringify(selectedCompany.extensions ?? {})) ?? await engine.openPapSession(subject.subjectRef);
+    const session = previous.find(value => value.connected && matchesNegotiatedSession(value, selectedCompany)) ?? await engine.openPapSession(subject.subjectRef);
     check(); this.assertCurrentEngine(engine); await (await this.consumer()).assertActive(); check();
     const sessionRef = 'sessionRef' in session ? session.sessionRef : session.ref;
     await engine.store.transaction(state => {
@@ -688,9 +688,11 @@ export class PapService extends Service {
       requirePap(scopes.every(scope => company.scopes.includes(scope)) && (session.accountSlot || scopes.length === 0), 'insufficient_scope');
       const prior = state.product?.operations[input.operationRef];
       const priorSession = prior && state.sessions[prior.sessionRef];
-      if (prior && priorSession && priorSession.protocolVersion !== company.protocolVersion)
+      if (prior && priorSession && priorSession.protocolVersion !== company.protocolVersion) {
         requirePap(session.subjectRef === priorSession.subjectRef && session.accountSlot === priorSession.accountSlot &&
           scopes.length === prior.scopes.length && scopes.every(scope => prior.scopes.includes(scope)), 'permission_denied');
+        requirePap(matchesNegotiatedSession(session, company), 'operation_reauthorization_required');
+      }
       state.product ??= { operations: {} }; state.product.disabled = state.product.disabled?.filter(reference => reference !== input.operationRef); state.product.operations[input.operationRef] = { companyRef: company.ref, method: route.method, template: route.template, resource: route.resource, sessionRef: input.sessionRef, scopes, generation: state.generation + 1 };
       return { operationRef: input.operationRef, enabled: true };
     });

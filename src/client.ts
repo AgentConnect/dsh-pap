@@ -15,7 +15,7 @@ import { findOperation, isOrderPdfRoute, operationRef } from './product-operatio
 import { POPPY_APPROVAL, approvalHeader, isOperationsRoute, type OperationChallenge } from './operations-approval.js';
 import { SafeHttpsTransport } from './network.js';
 import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, Operation, PapState, Session, Subject } from './types.js';
-import { httpsUrl, htu, id, isPapLoopbackRedirect, jwtParts, matchedRoute, parseJson, scopeFor, sha256 } from './util.js';
+import { httpsUrl, htu, id, isPapLoopbackRedirect, jwtParts, matchedRoute, matchesNegotiatedSession, parseJson, scopeFor, sha256 } from './util.js';
 
 function secureEqual(a: unknown, b: string): boolean {
   return typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -120,8 +120,7 @@ export class PapClient {
       const company = this.company(state, subject.companyRef);
       requirePap(subject.mode === 'regular' && previous.protocolVersion !== company.protocolVersion, 'permission_denied');
       const existing = Object.values(state.sessions).find(session => session.connected && session.subjectRef === subject.ref &&
-        session.accountSlot === previous.accountSlot && session.protocolVersion === company.protocolVersion &&
-        JSON.stringify(session.extensions ?? {}) === JSON.stringify(company.extensions ?? {}));
+        session.accountSlot === previous.accountSlot && matchesNegotiatedSession(session, company));
       return { sessionRef: (existing ?? this.newSession(state, subject, previous.accountSlot)).ref };
     });
   }

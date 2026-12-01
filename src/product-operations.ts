@@ -1,5 +1,5 @@
 import { PapError, requirePap } from './errors.js';
-import { httpsUrl, htu, sha256, sha256Hex } from './util.js';
+import { httpsUrl, htu, matchesNegotiatedSession, sha256, sha256Hex } from './util.js';
 import { isUcpRead, supportsFrontviaConfirmation } from './ucp.js';
 import { FRONTVIA_CONFIRMATION_HEADER } from './frontvia-checkout.js';
 import { strictJson } from './strict-json.js';
@@ -37,7 +37,7 @@ export function publicOperations(state: PapState, enabledOnly = false, managemen
         if (session.connected) reauthorization = { scopes: [], anonymousSessionRef: session.ref };
       } else {
         const replacement = Object.values(state.sessions).find(candidate => candidate.connected && candidate.subjectRef === session.subjectRef &&
-          candidate.protocolVersion === company.protocolVersion && candidate.accountSlot === session.accountSlot);
+          candidate.accountSlot === session.accountSlot && matchesNegotiatedSession(candidate, company));
         reauthorization = { scopes: approval.scopes, ...(replacement ? { sessionRef: replacement.ref } : {}) };
       }
     }

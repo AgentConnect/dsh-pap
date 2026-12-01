@@ -268,13 +268,15 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
   const endpoint = origin + '/ucp/v1', target = endpoint + '/checkout-sessions';
   const version = '2026-08-25';
   let papVersion = '1.0';
+  let advertisesUcp = true;
   const f = await fixture(t, {autoConnect:true, ucpPlatformProfileUrl:platform});
   const proofs: {version: string; sid: unknown; userId: unknown}[] = [];
   const body = {line_items:[{item:{id:'catalog-variant'},quantity:1}]};
   f.transport.override = (url, options) => {
     const path = new URL(url).pathname;
     if (path === '/.well-known/poppy.json') return jsonResponse(url, {
-      protocol_version:papVersion, organization:{name:'Shop', domain:'shop.example'}, extensions:{ucp:[{version:'1'}]},
+      protocol_version:papVersion, organization:{name:'Shop', domain:'shop.example'},
+      ...(advertisesUcp ? {extensions:{ucp:[{version:'1'}]}} : {apis:[{type:'openapi',url:origin+'/openapi.json'}]}),
     });
     if (path === '/.well-known/ucp') return jsonResponse(url, {ucp:{
       version, services:{'dev.ucp.shopping':[{version, transport:'rest', ...(url === platform ? {} : {endpoint})}]},
@@ -285,6 +287,7 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
     assert.equal(options?.method,'POST');
     assert.deepEqual(JSON.parse(options?.body ?? ''),body);
     assert.equal(headers['poppy-version'],papVersion);
+    assert.equal(headers['poppy-extensions'],'"ucp";v="1"');
     assert.equal(headers['ucp-agent'],`profile="${platform}"`);
     assert.equal(headers.authorization,undefined);
     const compact = headers['poppy-session']!;
@@ -300,8 +303,15 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
   const operation = async () => (value(await f.execute('pap_operations')) as unknown as Value[])
     .find(item=>item.operationId==='create_checkout')!;
   f.policy.set('write','allow');
+  let earlierWithoutUcp: Value | undefined;
+  if (mode === 'regular') {
+    papVersion = '0.4'; advertisesUcp = false;
+    await connect();
+    earlierWithoutUcp = (value(await f.manager.status()).sessions as Value[])[0]!;
+    papVersion = '1.0'; advertisesUcp = true;
+  }
   const connected = await connect();
-  const regular = (value(await f.manager.status()).sessions as Value[])[0]!;
+  const regular = (value(await f.manager.status()).sessions as Value[]).find(item=>!item.staleVersion)!;
   const original = mode === 'anonymous'
     ? value(await f.manager.manage({action:'session/connect',companyRef:connected.company.companyRef,mode}))
     : regular;
@@ -315,7 +325,7 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
 
   papVersion = '0.4';
   await connect();
-  const current = (value(await f.manager.status()).sessions as Value[]).find(item=>!item.staleVersion)!;
+  const current = (value(await f.manager.status()).sessions as Value[]).find(item=>!item.staleVersion&&item.sessionRef!==earlierWithoutUcp?.sessionRef)!;
   assert(current);
   const stale = await operation();
   assert.equal(stale.operationRef,operationRef);
@@ -340,6 +350,11 @@ for (const mode of ['regular','anonymous'] as const) test(`a version change requ
     error(await f.execute('pap_request',{operationRef,action:'operation/restart-anonymous',previousSessionRef:original.sessionRef}),'permission_denied');
     assert.equal(Object.keys((await engine.store.read()).sessions).length,Object.keys(before.sessions).length);
   } else {
+    assert(earlierWithoutUcp);
+    const reconnected = value(await f.manager.manage({action:'session/reconnect',sessionRef:original.sessionRef}));
+    assert.equal(reconnected.sessionRef,current.sessionRef);
+    error(await enable(earlierWithoutUcp.sessionRef),'operation_reauthorization_required');
+    assert.equal((await engine.store.read()).product?.operations[operationRef]?.sessionRef,original.sessionRef);
     value(await f.manager.manage({action:'session/disconnect',sessionRef:original.sessionRef}));
     error(await request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f2'),'operation_reauthorization_required');
   }
