@@ -169,7 +169,11 @@ test('PAP connections asks the owner to reconnect and confirm the original check
   const manage=f.pap.manage;
   f.pap.manage=async input=>{
     const result=await manage(input);
-    if(input.action==='session/connect')operation.reauthorization.sessionRef='session-account';
+    if(input.action==='session/reconnect'){
+      assert.equal(input.sessionRef,'old-session');
+      f.state.sessions.push({sessionRef:'session-account',companyRef:'cmp1',connected:true,account:true,accountSlot:'account-user'});
+      operation.reauthorization.sessionRef='session-account';
+    }
     if(input.action==='operation/enable')delete f.operations[0].reauthorization;
     return result;
   };
@@ -181,11 +185,39 @@ test('PAP connections asks the owner to reconnect and confirm the original check
   assert.deepEqual(f.calls,[]);
   fireEvent.click(screen.getByRole('button',{name:'重新连接'}));
   await waitFor(()=>assert.equal((screen.getByRole('button',{name:'刷新连接状态'}) as HTMLButtonElement).disabled,false));
-  assert.deepEqual(f.calls,[{action:'session/connect',companyRef:'cmp1',accountSlot:'account-user'}]);
+  assert.deepEqual(f.calls,[{action:'session/reconnect',sessionRef:'old-session'}]);
   assert(screen.getByText('Demo · POST /checkout-sessions · checkout:write'));
   fireEvent.click(screen.getByRole('button',{name:'重新允许 POST /checkout-sessions'}));
   await waitFor(()=>assert.equal((screen.getByRole('button',{name:'刷新连接状态'}) as HTMLButtonElement).disabled,false));
   assert.deepEqual(f.calls[1],{action:'operation/enable',operationRef:'checkout',sessionRef:'session-account',scopes:['checkout:write']});
   assert.equal(screen.queryByText('协议更新后需要重新允许该操作。'),null);
   controller.dispose(); f.controller.dispose();
+});
+
+test('PAP connections requires explicit fresh anonymous authorization when a regular session is available',async()=>{
+  const f=world('ready');
+  f.state.companies=[{companyRef:'cmp1',name:'Demo',authMode:'no_as',scopes:[]}];
+  f.state.sessions=[
+    {sessionRef:'old-anonymous',companyRef:'cmp1',connected:true,account:false,staleVersion:true,anonymous:true},
+    {sessionRef:'current-regular',companyRef:'cmp1',connected:true,account:false},
+  ];
+  f.operations.push({operationRef:'checkout',companyRef:'cmp1',method:'POST',path:'/checkout-sessions',enabled:false,account:false,
+    reauthorization:{anonymousSessionRef:'old-anonymous',scopes:[]}});
+  const manage=f.pap.manage;
+  f.pap.manage=async input=>{
+    const result=await manage(input);
+    if(input.action==='operation/restart-anonymous')delete f.operations[0].reauthorization;
+    return result;
+  };
+  render(createElement(PapConnections,{controller:f.controller})); await act(()=>f.controller.refresh());
+  assert(screen.getByText('Demo · 匿名连接 · 协议版本已变更'));
+  assert(screen.getByText('这个操作使用过匿名连接。继续将创建新的匿名身份。'));
+  assert.equal(screen.getAllByRole('button',{name:'重新连接'}).length,1);
+  assert.equal((screen.getByRole('button',{name:'重新连接'}) as HTMLButtonElement).disabled,true);
+  assert.deepEqual(f.calls,[]);
+  fireEvent.click(screen.getByRole('button',{name:'新建匿名连接并重新允许 POST /checkout-sessions'}));
+  await waitFor(()=>assert.equal((screen.getByRole('button',{name:'刷新连接状态'}) as HTMLButtonElement).disabled,false));
+  assert.deepEqual(f.calls,[{action:'operation/restart-anonymous',operationRef:'checkout',previousSessionRef:'old-anonymous'}]);
+  assert.equal(screen.queryByText('这个操作使用过匿名连接。继续将创建新的匿名身份。'),null);
+  f.controller.dispose();
 });

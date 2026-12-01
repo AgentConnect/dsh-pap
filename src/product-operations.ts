@@ -30,12 +30,17 @@ export function publicOperations(state: PapState, enabledOnly = false, managemen
     const session = approval && state.sessions[approval.sessionRef];
     const staleVersion = Boolean(session && session.protocolVersion !== company.protocolVersion);
     if (enabledOnly && (!approval || staleVersion)) continue;
-    const replacement = management && staleVersion && session && Object.values(state.sessions).find(candidate =>
-        candidate.connected && candidate.protocolVersion === company.protocolVersion && candidate.accountSlot === session.accountSlot &&
-        state.subjects[candidate.subjectRef]?.companyRef === company.ref);
-    const reauthorization = management && staleVersion && approval
-      ? { scopes: approval.scopes, ...(replacement ? { sessionRef: replacement.ref } : {}) }
-      : undefined;
+    const subject = session && state.subjects[session.subjectRef];
+    let reauthorization: { scopes: string[]; sessionRef?: string; anonymousSessionRef?: string } | undefined;
+    if (management && staleVersion && session && approval && subject?.companyRef === company.ref) {
+      if (subject.mode === 'anonymous') {
+        if (session.connected) reauthorization = { scopes: [], anonymousSessionRef: session.ref };
+      } else {
+        const replacement = Object.values(state.sessions).find(candidate => candidate.connected && candidate.subjectRef === session.subjectRef &&
+          candidate.protocolVersion === company.protocolVersion && candidate.accountSlot === session.accountSlot);
+        reauthorization = { scopes: approval.scopes, ...(replacement ? { sessionRef: replacement.ref } : {}) };
+      }
+    }
     const bytes=route.bodySchema===undefined?0:Buffer.byteLength(JSON.stringify(route.bodySchema));
     const includeSchema=route.bodySchema!==undefined&&bytes<=32768&&schemaBytes+bytes<=262144;
     if(includeSchema)schemaBytes+=bytes;

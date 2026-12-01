@@ -263,13 +263,13 @@ test('negotiated Frontvia prepare uses exact owner consent under allow-all write
   assert.equal(f.transport.calls.filter(call => call.url.endsWith('/prepare')).length,1);
 });
 
-test('a version change requires the owner to rebind a previously enabled checkout', async t => {
+for (const mode of ['regular','anonymous'] as const) test(`a version change requires the owner to reauthorize a previously enabled ${mode} checkout`, async t => {
   const platform = 'https://platform.test/.well-known/ucp', origin = 'https://shop.example';
   const endpoint = origin + '/ucp/v1', target = endpoint + '/checkout-sessions';
   const version = '2026-08-25';
   let papVersion = '1.0';
   const f = await fixture(t, {autoConnect:true, ucpPlatformProfileUrl:platform});
-  const proofs: {version: string; sid: unknown}[] = [];
+  const proofs: {version: string; sid: unknown; userId: unknown}[] = [];
   const body = {line_items:[{item:{id:'catalog-variant'},quantity:1}]};
   f.transport.override = (url, options) => {
     const path = new URL(url).pathname;
@@ -293,15 +293,18 @@ test('a version change requires the owner to rebind a previously enabled checkou
     assert(verifyCompact(compact,(delegation.payload.cnf as {jwk:typeof f.host.identity.jwk}).jwk));
     assert.equal(session.payload.htm,'POST');
     assert.equal(session.payload.htu,target);
-    proofs.push({version:papVersion,sid:session.payload.sid});
+    proofs.push({version:papVersion,sid:session.payload.sid,userId:session.payload.sub});
     return jsonResponse(url,{id:'draft',continue_url:origin+'/handoff/draft'},201);
   };
   const connect = async () => value(await f.execute('pap_connect',{domain:'shop.example'}));
   const operation = async () => (value(await f.execute('pap_operations')) as unknown as Value[])
     .find(item=>item.operationId==='create_checkout')!;
   f.policy.set('write','allow');
-  await connect();
-  const original = (value(await f.manager.status()).sessions as Value[])[0]!;
+  const connected = await connect();
+  const regular = (value(await f.manager.status()).sessions as Value[])[0]!;
+  const original = mode === 'anonymous'
+    ? value(await f.manager.manage({action:'session/connect',companyRef:connected.company.companyRef,mode}))
+    : regular;
   const {operationRef} = await operation();
   const enable = (sessionRef: string) => f.manager.manage({action:'operation/enable',operationRef,sessionRef});
   value(await enable(original.sessionRef));
@@ -312,7 +315,7 @@ test('a version change requires the owner to rebind a previously enabled checkou
 
   papVersion = '0.4';
   await connect();
-  const current = (value(await f.manager.status()).sessions as Value[]).find(item=>item.sessionRef!==original.sessionRef)!;
+  const current = (value(await f.manager.status()).sessions as Value[]).find(item=>!item.staleVersion)!;
   assert(current);
   const stale = await operation();
   assert.equal(stale.operationRef,operationRef);
@@ -321,19 +324,42 @@ test('a version change requires the owner to rebind a previously enabled checkou
   assert.equal(stale.reauthorization,undefined); // Only the owner Remote sees the replacement binding.
   const ownerCatalog = value(await f.manager.operations()) as unknown as Value[];
   assert.deepEqual(ownerCatalog.find(item=>item.operationRef===operationRef)?.reauthorization,
-    {sessionRef:current.sessionRef,scopes:[]});
+    mode === 'anonymous' ? {anonymousSessionRef:original.sessionRef,scopes:[]} : {sessionRef:current.sessionRef,scopes:[]});
   const engine = (f.service as unknown as {client:PapClient}).client;
   assert(!publicOperations(await engine.store.read(),true).some(entry=>(entry as Value).operationRef===operationRef));
   const rejected = await request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f2');
   error(rejected,'operation_reauthorization_required');
   if (!rejected.ok) assert.equal(rejected.error.businessRequest,'not_sent');
   error(await enable(original.sessionRef),'operation_reauthorization_required');
-  value(await f.manager.manage({action:'session/disconnect',sessionRef:original.sessionRef}));
-  error(await request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f2'),'operation_reauthorization_required');
+  const restart = (previousSessionRef: string) => f.manager.manage({action:'operation/restart-anonymous',operationRef,previousSessionRef});
+  if (mode === 'anonymous') {
+    const before = await engine.store.read();
+    error(await enable(current.sessionRef),'permission_denied');
+    error(await f.manager.manage({action:'session/reconnect',sessionRef:original.sessionRef}),'permission_denied');
+    error(await restart(regular.sessionRef),'state_conflict');
+    error(await f.execute('pap_request',{operationRef,action:'operation/restart-anonymous',previousSessionRef:original.sessionRef}),'permission_denied');
+    assert.equal(Object.keys((await engine.store.read()).sessions).length,Object.keys(before.sessions).length);
+  } else {
+    value(await f.manager.manage({action:'session/disconnect',sessionRef:original.sessionRef}));
+    error(await request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f2'),'operation_reauthorization_required');
+  }
   assert.equal(f.host.sessionCount,1);
   assert.equal(f.transport.calls.filter(call=>call.url===target).length,1);
 
-  value(await enable(current.sessionRef));
+  if (mode === 'anonymous') {
+    value(await restart(original.sessionRef));
+    error(await restart(original.sessionRef),'state_conflict');
+    const state = await engine.store.read();
+    const old = state.sessions[original.sessionRef]!;
+    const replacement = state.sessions[state.product!.operations[operationRef]!.sessionRef]!;
+    assert.equal(state.subjects[replacement.subjectRef]?.mode,'anonymous');
+    assert.equal(replacement.accountSlot,undefined);
+    assert.notEqual(replacement.subjectRef,old.subjectRef);
+    assert.equal(Object.values(state.sessions).filter(session=>session.subjectRef===old.subjectRef).length,1);
+    assert.notEqual(state.subjects[replacement.subjectRef]?.userId,state.subjects[state.sessions[current.sessionRef]!.subjectRef]?.userId);
+  } else {
+    value(await enable(current.sessionRef));
+  }
   assert.equal((await operation()).unavailableReason,undefined);
   f.policy.set('write','ask');
   const resumed = request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f2');
@@ -343,6 +369,13 @@ test('a version change requires the owner to rebind a previously enabled checkou
   assert.deepEqual(value(await resumed),{status:201,body:{id:'draft',continue_url:origin+'/handoff/draft'}});
   assert.deepEqual(proofs.map(proof=>proof.version),['1.0','0.4']);
   assert.notEqual(proofs[0]?.sid,proofs[1]?.sid);
+  if (mode === 'anonymous') {
+    assert.notEqual(proofs[0]?.userId,proofs[1]?.userId);
+    value(await f.manager.manage({action:'operation/disable',operationRef}));
+    error(await restart(original.sessionRef),'permission_denied');
+  } else {
+    assert.equal(proofs[0]?.userId,proofs[1]?.userId);
+  }
 });
 
 test('PAP reconnect keeps an account-bound permission scoped to the original account', async t => {
@@ -358,14 +391,19 @@ test('PAP reconnect keeps an account-bound permission scoped to the original acc
   }) : undefined;
   const discovered = value(await f.manager.manage({action:'company/discover',domain:'shop.example'}));
   assert.equal(discovered.companyRef,company.companyRef);
-  const anonymous = value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef}));
+  const signedOut = value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef}));
   const afterConnect = await engine.store.read();
   assert.equal(afterConnect.product?.operations[read.operationRef]?.sessionRef,account.sessionRef);
   assert.equal(afterConnect.product?.operations[write.operationRef]?.sessionRef,account.sessionRef);
-  assert.equal(afterConnect.sessions[anonymous.sessionRef]?.protocolVersion,'0.4');
+  assert.equal(afterConnect.sessions[signedOut.sessionRef]?.protocolVersion,'0.4');
   assert.deepEqual((await catalog()).find(item=>item.operationRef===write.operationRef)?.reauthorization,{scopes:['orders:read']});
-  error(await enable(anonymous.sessionRef,[]),'permission_denied');
-  const current = value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef,accountSlot:pending.accountSlot}));
+  error(await enable(signedOut.sessionRef,[]),'permission_denied');
+  const reconnect = () => f.manager.manage({action:'session/reconnect',sessionRef:account.sessionRef});
+  const current = value(await reconnect());
+  assert.equal(value(await reconnect()).sessionRef,current.sessionRef);
+  const afterReconnect = await engine.store.read();
+  assert.equal(afterReconnect.sessions[current.sessionRef]?.subjectRef,afterConnect.sessions[account.sessionRef]?.subjectRef);
+  assert.equal(afterReconnect.sessions[current.sessionRef]?.accountSlot,pending.accountSlot);
   assert.deepEqual((await catalog()).find(item=>item.operationRef===write.operationRef)?.reauthorization,
     {sessionRef:current.sessionRef,scopes:['orders:read']});
   error(await enable(current.sessionRef,[]),'permission_denied');

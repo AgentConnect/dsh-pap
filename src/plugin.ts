@@ -298,10 +298,12 @@ export class PapService extends Service {
         pendingSignIns: Object.values(state.transactions).filter(value => value.status === 'pending' && value.expiresAt > Date.now()).map(value => ({ transactionRef:value.ref, accountSlot:value.accountSlot, ...(state.subjects[value.subjectRef]?{companyRef:state.subjects[value.subjectRef]!.companyRef}:{}), expiresAt:value.expiresAt })) } : {}),
       companies: Object.values(state.companies).map(value => ({ companyRef: value.ref, ...(businessMetadata?{domain:value.domain,companyId:value.companyId,discoveryExpiresAt:value.expiresAt,discoveryGeneration:value.generation,...(value.ucp?{ucpCapabilities:value.ucp.capabilities, ucpFulfillmentParents:value.ucp.fulfillmentParents}:{})}:{}), name: value.name, authMode: value.authMode, scopes: value.scopes })),
       sessions: Object.values(state.sessions).map(value => {
-        const companyRef = state.subjects[value.subjectRef]?.companyRef;
+        const subject = state.subjects[value.subjectRef];
+        const companyRef = subject?.companyRef;
         const company = companyRef && state.companies[companyRef];
         return { sessionRef: value.ref, ...(companyRef ? { companyRef } : {}), ...(businessMetadata?{generation:value.generation}:{}),
           ...(company && value.protocolVersion !== company.protocolVersion ? { staleVersion:true } : {}),
+          ...(includeManagementHints && subject?.mode === 'anonymous' ? { anonymous:true } : {}),
           connected: value.connected, account: Boolean(value.accountSlot), ...(value.accountSlot ? { accountSlot: value.accountSlot } : {}) };
       }),
       accounts: Object.values(state.grants).map(value => ({ accountSlot: value.accountSlot, ...(state.subjects[value.subjectRef] ? { companyRef:state.subjects[value.subjectRef]!.companyRef } : {}), status: value.status, scopes: value.scope,canRefresh:value.status==='active'&&Boolean(value.refreshToken) })),
@@ -653,8 +655,9 @@ export class PapService extends Service {
         const { route } = findOperation(state, operation.operationRef);
         if (!isUcpRead(route) && (!['GET','HEAD'].includes(route.method) || route.requiresConsent)) continue;
         const prior = state.product?.operations[operation.operationRef];
+        const priorSession = prior && state.sessions[prior.sessionRef];
         if (state.product?.disabled?.includes(operation.operationRef) ||
-          prior && (prior.scopes.length || state.sessions[prior.sessionRef]?.accountSlot)) continue;
+          prior && (prior.scopes.length || priorSession?.accountSlot || priorSession?.subjectRef !== storedSession.subjectRef)) continue;
         state.product ??= { operations: {} };
         state.product.operations[operation.operationRef] = { companyRef: current.ref, method: route.method, template: route.template,
           resource: route.resource, sessionRef, scopes: [], generation: state.generation + 1 };
@@ -673,6 +676,8 @@ export class PapService extends Service {
       const subject = await engine.getOrCreatePapUser(input.companyRef, input.mode ?? 'regular', true); check();
       return { ...subject, ...(await engine.openPapSession(subject.subjectRef, input.accountSlot)) };
     }
+    if (input.action === 'session/reconnect')
+      return engine.reconnectPapSession(input.sessionRef, () => { check(); this.assertCurrentEngine(engine); });
     if (input.action === 'session/disconnect') { await engine.disconnectPap(input.sessionRef); return null; }
     if (input.action === 'operation/disable') { await engine.store.transaction(state => { check(); state.product ??= {operations:{}}; delete state.product.operations[input.operationRef]; state.product.disabled = [...new Set([...(state.product.disabled ?? []), input.operationRef])]; }); return null; }
     if (input.action === 'operation/enable') return engine.store.transaction(state => {
@@ -684,11 +689,13 @@ export class PapService extends Service {
       const prior = state.product?.operations[input.operationRef];
       const priorSession = prior && state.sessions[prior.sessionRef];
       if (prior && priorSession && priorSession.protocolVersion !== company.protocolVersion)
-        requirePap(session.accountSlot === priorSession.accountSlot && scopes.length === prior.scopes.length &&
-          scopes.every(scope => prior.scopes.includes(scope)), 'permission_denied');
+        requirePap(session.subjectRef === priorSession.subjectRef && session.accountSlot === priorSession.accountSlot &&
+          scopes.length === prior.scopes.length && scopes.every(scope => prior.scopes.includes(scope)), 'permission_denied');
       state.product ??= { operations: {} }; state.product.disabled = state.product.disabled?.filter(reference => reference !== input.operationRef); state.product.operations[input.operationRef] = { companyRef: company.ref, method: route.method, template: route.template, resource: route.resource, sessionRef: input.sessionRef, scopes, generation: state.generation + 1 };
       return { operationRef: input.operationRef, enabled: true };
     });
+    if (input.action === 'operation/restart-anonymous')
+      return engine.restartAnonymousOperation(input.operationRef, input.previousSessionRef, () => { check(); this.assertCurrentEngine(engine); });
     if (input.action === 'account/sign-in') {
       const state = await engine.store.read(); const { company, route } = findOperation(state, input.operationRef); const session = state.sessions[input.sessionRef];
       requirePap(session?.connected && state.subjects[session.subjectRef]?.companyRef === company.ref, 'permission_denied');

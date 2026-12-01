@@ -227,9 +227,10 @@ compatible version advertised on the Company's host. It sends `Poppy-Version: 1.
 Companies or `Poppy-Version: 0.4` for an advertised 0.4 Company. Each Session
 pins its version and extension set. When the selected version changes, open
 a new Session before dispatching a request. Callers cannot override protocol headers.
-An existing operation bound to the old version requires explicit authorization
-in **PAP Connections** after reconnecting. The reauthorization retains the original
-account and scope, and the shared policy still governs each new request.
+In **PAP Connections**, reconnect a regular Session and authorize its operation again.
+The original user, account and scope are retained. For an anonymous operation, choose
+to create a fresh anonymous identity and authorize the operation explicitly. The shared
+policy still governs each new request.
 When the merchant offers Checkout to signed-out PAP buyers, the client sends
 `Poppy-Session` without an OAuth access token. Account access still requires
 the merchant's authorization.

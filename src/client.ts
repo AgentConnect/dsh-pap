@@ -11,7 +11,7 @@ import { PapError, requirePap, type PapAuthHint } from './errors.js';
 import type { PapHostOptions, PapSigningLease } from './host.js';
 import { PapStore } from './store.js';
 import { DelegationAttemptFailure, newDelegation, thumbprint, verifyCompact } from './delegation.js';
-import { isOrderPdfRoute, operationRef } from './product-operations.js';
+import { findOperation, isOrderPdfRoute, operationRef } from './product-operations.js';
 import { POPPY_APPROVAL, approvalHeader, isOperationsRoute, type OperationChallenge } from './operations-approval.js';
 import { SafeHttpsTransport } from './network.js';
 import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, Operation, PapState, Session, Subject } from './types.js';
@@ -88,21 +88,61 @@ export class PapClient {
       let subject = Object.values(state.subjects).find(x => x.companyRef === companyRef && x.companyId === company.companyId && sameBinding(x, this.options) && mode !== 'anonymous' && x.mode === mode && Boolean(x.agentId) === agent);
       if (!subject) {
         const sameUser = mode === 'regular' ? Object.values(state.subjects).find(x => x.companyId === company.companyId && sameBinding(x, this.options) && x.mode === 'regular') : undefined;
-        subject = { ref: id('subj'), companyRef, companyId: company.companyId, binding: this.options.binding, mode, userId: sameUser?.userId ?? id('usr'), ...(agent ? { agentId: id('agt') } : {}) };
-        state.subjects[subject.ref] = subject;
+        subject = this.newSubject(state, company, mode, agent, sameUser?.userId);
       }
       return { subjectRef: subject.ref };
     });
   }
+  private newSubject(state: PapState, company: Company, mode: Subject['mode'], agent: boolean, userId = id('usr')): Subject {
+    const subject: Subject = { ref: id('subj'), companyRef: company.ref, companyId: company.companyId,
+      binding: this.options.binding, mode, userId, ...(agent ? { agentId: id('agt') } : {}) };
+    state.subjects[subject.ref] = subject;
+    return subject;
+  }
+  private newSession(state: PapState, subject: Subject, accountSlot?: string): Session {
+    requirePap(!accountSlot || subject.mode === 'regular', 'permission_denied');
+    requirePap(subject.mode !== 'anonymous' || !Object.values(state.sessions).some(x => x.subjectRef === subject.ref), 'permission_denied');
+    if (accountSlot) requirePap(Object.values(state.grants).some(x => this.sameUser(state, x.subjectRef, subject) && x.accountSlot === accountSlot && x.status === 'active'), 'reauthorization_required');
+    const company = this.company(state, subject.companyRef);
+    const session: Session = { protocolVersion: company.protocolVersion, extensions: structuredClone(company.extensions ?? {}), ref: id('sesref'), subjectRef: subject.ref, sid: id('ses'), generation: 1, connected: true, ...(accountSlot ? { accountSlot } : {}) };
+    state.sessions[session.ref] = session;
+    return session;
+  }
   async openPapSession(subjectRef: string, accountSlot?: string): Promise<{ sessionRef: string }> {
+    return this.store.transaction(state => ({ sessionRef: this.newSession(state, this.subject(state, subjectRef), accountSlot).ref }));
+  }
+  async reconnectPapSession(sessionRef: string, check: () => void): Promise<{ sessionRef: string }> {
     return this.store.transaction(state => {
-      const subject = this.subject(state, subjectRef);
-      requirePap(!accountSlot || subject.mode === 'regular', 'permission_denied');
-      requirePap(subject.mode !== 'anonymous' || !Object.values(state.sessions).some(x => x.subjectRef === subjectRef), 'permission_denied');
-      if (accountSlot) requirePap(Object.values(state.grants).some(x => this.sameUser(state, x.subjectRef, subject) && x.accountSlot === accountSlot && x.status === 'active'), 'reauthorization_required');
+      check();
+      const previous = state.sessions[sessionRef];
+      requirePap(previous, 'disconnected');
+      const subject = this.subject(state, previous.subjectRef);
       const company = this.company(state, subject.companyRef);
-      const session: Session = { protocolVersion: company.protocolVersion, extensions: structuredClone(company.extensions ?? {}), ref: id('sesref'), subjectRef, sid: id('ses'), generation: 1, connected: true, ...(accountSlot ? { accountSlot } : {}) };
-      state.sessions[session.ref] = session; return { sessionRef: session.ref };
+      requirePap(subject.mode === 'regular' && previous.protocolVersion !== company.protocolVersion, 'permission_denied');
+      const existing = Object.values(state.sessions).find(session => session.connected && session.subjectRef === subject.ref &&
+        session.accountSlot === previous.accountSlot && session.protocolVersion === company.protocolVersion &&
+        JSON.stringify(session.extensions ?? {}) === JSON.stringify(company.extensions ?? {}));
+      return { sessionRef: (existing ?? this.newSession(state, subject, previous.accountSlot)).ref };
+    });
+  }
+  /** An explicit owner approval for a fresh anonymous session. No prior identity or account authority is carried. */
+  async restartAnonymousOperation(reference: string, previousSessionRef: string, check: () => void): Promise<{ operationRef: string; enabled: true }> {
+    return this.store.transaction(state => {
+      check();
+      const product = state.product;
+      const approval = product?.operations[reference];
+      requirePap(product && approval && !product.disabled?.includes(reference), 'permission_denied');
+      requirePap(approval.sessionRef === previousSessionRef, 'state_conflict');
+      const previous = state.sessions[previousSessionRef];
+      requirePap(previous?.connected && !previous.accountSlot, 'disconnected');
+      const subject = this.subject(state, previous.subjectRef);
+      const { company, route } = findOperation(state, reference);
+      requirePap(subject.mode === 'anonymous' && subject.companyRef === company.ref && !approval.scopes.length &&
+        previous.protocolVersion !== company.protocolVersion, 'permission_denied');
+      const replacement = this.newSession(state, this.newSubject(state, company, 'anonymous', Boolean(subject.agentId)));
+      product.operations[reference] = { companyRef: company.ref, method: route.method, template: route.template,
+        resource: route.resource, sessionRef: replacement.ref, scopes: [], generation: state.generation + 1 };
+      return { operationRef: reference, enabled: true };
     });
   }
   private company(state: PapState, ref: string): Company {
