@@ -158,3 +158,34 @@ test('PAP connections require explicit user disconnect and reconnect, preserving
   await waitFor(()=>assert.equal(f.calls.length,2));
   assert.deepEqual(f.calls[1],{action:'session/connect',companyRef:'cmp1',accountSlot:'account-user'});f.controller.dispose();
 });
+
+test('PAP connections asks the owner to reconnect and confirm the original checkout scope',async()=>{
+  const f=world('ready');
+  f.state.companies=[{companyRef:'cmp1',name:'Demo',authMode:'account',scopes:['checkout:write']}];
+  f.state.sessions=[{sessionRef:'old-session',companyRef:'cmp1',connected:true,account:true,accountSlot:'account-user',staleVersion:true}];
+  const operation={operationRef:'checkout',companyRef:'cmp1',method:'POST',path:'/checkout-sessions',enabled:false,account:true,
+    reauthorization:{scopes:['checkout:write'],sessionRef:undefined as string|undefined}};
+  f.operations.push(operation);
+  const manage=f.pap.manage;
+  f.pap.manage=async input=>{
+    const result=await manage(input);
+    if(input.action==='session/connect')operation.reauthorization.sessionRef='session-account';
+    if(input.action==='operation/enable')delete f.operations[0].reauthorization;
+    return result;
+  };
+  const controller=new PapSettingsController(()=>({pap:f.pap}));
+  render(createElement(PapConnections,{controller})); await act(()=>controller.refresh());
+  assert(screen.getByText('Demo · 协议版本已变更'));
+  assert(screen.getByText('请先重新连接该商家。'));
+  assert.equal(screen.queryByRole('button',{name:'重新允许 POST /checkout-sessions'}),null);
+  assert.deepEqual(f.calls,[]);
+  fireEvent.click(screen.getByRole('button',{name:'重新连接'}));
+  await waitFor(()=>assert.equal((screen.getByRole('button',{name:'刷新连接状态'}) as HTMLButtonElement).disabled,false));
+  assert.deepEqual(f.calls,[{action:'session/connect',companyRef:'cmp1',accountSlot:'account-user'}]);
+  assert(screen.getByText('Demo · POST /checkout-sessions · checkout:write'));
+  fireEvent.click(screen.getByRole('button',{name:'重新允许 POST /checkout-sessions'}));
+  await waitFor(()=>assert.equal((screen.getByRole('button',{name:'刷新连接状态'}) as HTMLButtonElement).disabled,false));
+  assert.deepEqual(f.calls[1],{action:'operation/enable',operationRef:'checkout',sessionRef:'session-account',scopes:['checkout:write']});
+  assert.equal(screen.queryByText('协议更新后需要重新允许该操作。'),null);
+  controller.dispose(); f.controller.dispose();
+});

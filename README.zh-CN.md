@@ -13,6 +13,7 @@ base64url `checkoutConfirmation`，PAP 将该确认帧纳入本次授权的请�
 
 客户端接受 PAP 1.x 和 0.4 发现档案，选择商家在同一主机公布的最新兼容协议，并将版本固定在 Session 中。
 商家仅发布 PAP 0.4 时，客户端逐请求签发 `Poppy-Session` 并发送 `Poppy-Version: 0.4`。
+商家切换协议版本后，请在「PAP 连接」重新连接并重新允许绑定旧连接的操作。原账户与权限范围随确认保留，请求继续受统一策略约束。
 商家允许未登录的 PAP 买家结算时，请求携带签名的 `Poppy-Session`，无需 OAuth 令牌。账号访问仍需商家授权。
 
 ## 与 ANP、MCP 的关系

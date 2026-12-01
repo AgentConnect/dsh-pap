@@ -243,8 +243,9 @@ export class PapClient {
       await this.awaitCooldown(resourceCooldownKey(initialCompany.companyId, initialRoute.resource), waitContext);
       await this.ensureCompanyFresh(initialSession.subjectRef);
       const state = await this.store.read(); const session = this.session(state, sessionRef); const subject = this.subject(state, session.subjectRef); const company = this.company(state, subject.companyRef);
+      const bound = reference !== undefined && state.product?.operations[reference]?.sessionRef === sessionRef;
       requirePap((company.protocolVersion === '0.4' || company.protocolVersion === '1.0') &&
-        session.protocolVersion === company.protocolVersion, 'version_unsupported');
+        session.protocolVersion === company.protocolVersion, bound ? 'operation_reauthorization_required' : 'version_unsupported');
       const method = (frozen.method ?? 'GET').toUpperCase(); const url = httpsUrl(frozen.url).href;
       requirePap(/^[A-Z]+$/.test(method), 'unsafe_destination');
       const reserved = [...company.sources.map(x => x.url), company.metadata?.token_endpoint, company.metadata?.authorization_endpoint, company.metadata?.revocation_endpoint, company.metadata?.pushed_authorization_request_endpoint].filter((x): x is string => Boolean(x));

@@ -3,8 +3,8 @@ import { negotiateUcp } from './ucp.js';
 import { PapError, requirePap } from './errors.js';
 import { httpsUrl, id, object, parseJson, sha256, sha256Hex, strings } from './util.js';
 const optionalStrings = (value: unknown) => value === undefined ? undefined : strings(value);
-function supportsPapVersion(version: unknown): version is string {
-  return typeof version === 'string' && (version === '0.4' || /^1\.[0-9]+$/.test(version));
+function supportsPapVersion(version: string): boolean {
+  return version === '0.4' || /^1\.[0-9]+$/.test(version);
 }
 function comparePapVersions(a: string, b: string): number {
   const aMinor = a.slice(2).replace(/^0+(?=\d)/, '');
@@ -52,7 +52,8 @@ export class PapDiscovery {
     }
     requirePap(response?.status === 200 && url.pathname === '/.well-known/poppy.json' && !url.search, 'discovery_failed');
     const primary = parseJson(response);
-    requirePap(supportsPapVersion(primary.protocol_version), 'unsupported_profile');
+    const preferredVersion = primary.protocol_version;
+    requirePap(typeof preferredVersion === 'string' && /^[0-9]+\.[0-9]+$/.test(preferredVersion), 'unsupported_profile');
     const organizationOf = (document: JsonObject) => {
       const {domain, name} = object(document.organization);
       requirePap(typeof domain === 'string' && domain.toLowerCase() === url.host.toLowerCase() &&
@@ -69,15 +70,18 @@ export class PapDiscovery {
       requirePap(result.status === 200, 'discovery_failed'); record(result); return parseJson(result);
     };
     const alternatives = primary.supported_versions === undefined ? {} : object(primary.supported_versions);
-    const chosenVersion = [primary.protocol_version, ...Object.keys(alternatives)]
+    const chosenVersion = [preferredVersion, ...Object.keys(alternatives)]
       .filter(supportsPapVersion).sort(comparePapVersions)[0];
     requirePap(chosenVersion, 'unsupported_profile');
     let doc = primary;
     let organization = primaryOrganization;
-    if (chosenVersion !== primary.protocol_version) {
+    if (chosenVersion !== preferredVersion) {
       const target = httpsUrl(alternatives[chosenVersion]);
       requirePap(target.origin === origin, 'unsafe_destination');
-      doc = await read(target.href);
+      const alternateResponse = await request(target.href);
+      requirePap(alternateResponse.status === 200 && alternateResponse.url === target.href, 'discovery_failed');
+      record(alternateResponse);
+      doc = parseJson(alternateResponse);
       requirePap(doc.protocol_version === chosenVersion && doc.supported_versions === undefined, 'unsupported_profile');
       organization = organizationOf(doc);
     }

@@ -135,10 +135,10 @@ test('Frontvia order history uses the negotiated PAP Session and only its allowe
     await assert.rejects(f.client.dispatchPap(f.sessionRef,{url:`${origin}/ucp/v1${path}`}),{code:'unsafe_destination'});
   assert.equal(transport.calls.length,count);
 });
-test('PAP rejects retired or unknown versions without following an alternate',async()=>{
-  for(const version of ['0.3','1.x','2.0']){
+test('PAP rejects malformed preferred versions and incompatible offers without following an alternate',async()=>{
+  for(const [version,alternate] of [['1.x','0.4'],['1.0.1','1.0'],['0.3','0.2'],['2.0','2.1']] as const){
     const transport=fixture();
-    transport.override=url=>jsonResponse(url,{protocol_version:version,supported_versions:{'1.0':`${origin}/poppy/1.0.json`},organization:{name:'Shop',domain:'shop.example'}});
+    transport.override=url=>jsonResponse(url,{protocol_version:version,supported_versions:{[alternate]:`${origin}/poppy/${alternate}.json`},organization:{name:'Shop',domain:'shop.example'}});
     await assert.rejects(new PapDiscovery(transport,()=>Date.now(),platformUrl).resolve('shop.example'),{code:'unsupported_profile'});
     assert.equal(transport.calls.length,1);
   }
