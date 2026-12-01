@@ -243,6 +243,8 @@ export class PapClient {
       await this.awaitCooldown(resourceCooldownKey(initialCompany.companyId, initialRoute.resource), waitContext);
       await this.ensureCompanyFresh(initialSession.subjectRef);
       const state = await this.store.read(); const session = this.session(state, sessionRef); const subject = this.subject(state, session.subjectRef); const company = this.company(state, subject.companyRef);
+      requirePap((company.protocolVersion === '0.4' || company.protocolVersion === '1.0') &&
+        session.protocolVersion === company.protocolVersion, 'version_unsupported');
       const method = (frozen.method ?? 'GET').toUpperCase(); const url = httpsUrl(frozen.url).href;
       requirePap(/^[A-Z]+$/.test(method), 'unsafe_destination');
       const reserved = [...company.sources.map(x => x.url), company.metadata?.token_endpoint, company.metadata?.authorization_endpoint, company.metadata?.revocation_endpoint, company.metadata?.pushed_authorization_request_endpoint].filter((x): x is string => Boolean(x));
@@ -270,7 +272,6 @@ export class PapClient {
         requirePap(shared?.refreshToken && !retriedToken, 'reauthorization_required');
         await this.refreshAccountGrant(shared.ref, sessionRef, route.resource); retriedToken = true; continue;
       }
-      requirePap(session.protocolVersion === '1.0' && company.protocolVersion === '1.0', 'version_unsupported');
       if (route.channel === 'ucp') requirePap(session.extensions?.ucp === '1' && company.ucp && this.options.ucpPlatformProfileUrl, 'unsupported_profile');
       if (!session.accountSlot) requirePap(!accountContext, 'reauthorization_required');
       if (grant) {

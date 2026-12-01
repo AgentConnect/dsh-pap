@@ -15,6 +15,8 @@ import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, operationRequestSchema, type PapH
 import type { ProtocolIdentityClient, ProtocolKeyReference, ProtocolSignerLease } from '../src/protocol-adapter.js';
 import type { Company, HttpTransport, KeyRef, KeyScope, PapState, ProductOperationApproval } from '../src/types.js';
 import { PapError, requirePap } from '../src/errors.js';
+import { verifyCompact } from '../src/delegation.js';
+import { jwtParts } from '../src/util.js';
 import { binding, FixtureHost, FixtureTransport, jsonResponse, secrets } from './fixture.js';
 import { operationRef, prepareDiscoveredOperation, publicResponse } from '../src/product-operations.js';
 import { negotiateUcp } from '../src/ucp.js';
@@ -261,7 +263,7 @@ test('negotiated Frontvia prepare uses exact owner consent under allow-all write
   assert.equal(f.transport.calls.filter(call => call.url.endsWith('/prepare')).length,1);
 });
 
-test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalog and Cart peer', async t => {
+for (const papVersion of ['0.4', '1.0']) test(`PAP ${papVersion} business client signs Catalog, Cart and Checkout requests to an HTTPS UCP peer`, async t => {
   const root=await mkdtemp(join(tmpdir(),'pap-ucp-peer-'));
   const key=join(root,'tls.key'),cert=join(root,'tls.crt');
   t.after(()=>rm(root,{recursive:true,force:true}));
@@ -271,6 +273,7 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   const spec=`https://ucp.dev/${version}`;
   const capabilities={
     'dev.ucp.shopping.catalog.search':[{version,spec:spec+'/specification/shopping/catalog/',schema:spec+'/schemas/shopping/catalog_search.json'}],
+    'dev.ucp.shopping.checkout':[{version,spec:spec+'/specification/shopping/checkout/',schema:spec+'/schemas/shopping/checkout.json'}],
     'dev.ucp.shopping.cart':[{version,spec:spec+'/specification/shopping/cart/',schema:spec+'/schemas/shopping/cart.json'}],
   };
   const shopping={version,transport:'rest',spec:spec+'/specification/overview/',schema:spec+'/services/shopping/rest.openapi.json'};
@@ -281,13 +284,17 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   const createKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f1';
   const replaceKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f2';
   const staleKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f3';
+  const checkoutKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f4';
+  const checkout={ucp:{version,status:'success',capabilities,payment_handlers:{}},id:'checkout_tea',
+    status:'requires_escalation',continue_url:origin+'/checkout/handoff'};
   const cart=(quantity:number)=>{
     const totals=[{type:'subtotal',display_text:'Subtotal',amount:800*quantity},{type:'total',display_text:'Total',amount:800*quantity}];
     return {ucp:{version,status:'success',capabilities},id:'cart_tea',currency:'USD',
       line_items:[{id:'line_tea',item:{id:'variant_tea',title:'Tea',price:800},quantity,totals}],totals};
   };
   const stale={ucp:{version,status:'error'},messages:[{type:'error',code:'stale_cart',content:'Cart has changed.'}]};
-  const calls:string[]=[],discovery:string[]=[],requestIds=new Set<string>();
+  const calls:string[]=[],discovery:string[]=[],requestIds=new Set<string>(), proofIds=new Set<unknown>();
+  let host:FixtureHost, sessionId:unknown;
   let etag='"cart-v1"';
   let peerFailure:unknown;
   const server=https.createServer({key:await readFile(key),cert:ca},async(request,response)=>{
@@ -304,16 +311,29 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
           return send(200,{ucp:{version,capabilities,payment_handlers:{},
             services:{'dev.ucp.shopping':[shopping]}}});
         if(path==='/.well-known/poppy.json')
-          return send(200,{protocol_version:'1.0',organization,extensions:{ucp:[{version:'1'}]}});
+          return send(200,{protocol_version:papVersion,organization,extensions:{ucp:[{version:'1'}]}});
         if(path==='/.well-known/ucp')return send(200,{ucp:{version,capabilities,payment_handlers:{},
           services:{'dev.ucp.shopping':[{...shopping,endpoint:origin+'/shopping'}]}}});
         return send(404,{});
       }
       calls.push(request.method+' '+path);
-      assert.equal(request.headers['poppy-version'],'1.0');
+      assert.equal(request.headers['poppy-version'],papVersion);
       assert.equal(request.headers['poppy-extensions'],'"ucp";v="1"');
       assert.equal(request.headers['ucp-agent'],`profile="${platform}"`);
-      assert.equal(typeof request.headers['poppy-session'],'string');
+      const compact=request.headers['poppy-session'];
+      assert(typeof compact==='string');
+      const session=jwtParts(compact), delegation=jwtParts(session.header.poppy_dlg as string);
+      assert(verifyCompact(session.header.poppy_dlg as string,host.identity.jwk));
+      assert(verifyCompact(compact,(delegation.payload.cnf as {jwk:typeof host.identity.jwk}).jwk));
+      assert.equal(session.payload.iss,binding.clientId);
+      assert.equal(session.payload.aud,origin);
+      assert.equal(session.payload.htm,request.method);
+      assert.equal(session.payload.htu,origin+path);
+      assert.equal(Object.hasOwn(session.payload,'ath'),false);
+      sessionId ??= session.payload.sid;
+      assert.equal(session.payload.sid,sessionId);
+      assert(typeof session.payload.jti==='string'&&!proofIds.has(session.payload.jti));
+      proofIds.add(session.payload.jti);
       assert.equal(request.headers.authorization,undefined);
       assert.equal(request.headers['content-type'],'application/json');
       const requestId=request.headers['request-id'];
@@ -334,6 +354,11 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
         assert.equal(request.headers['idempotency-key'],createKey);
         return send(201,cart(1),etag);
       }
+      if(path==='/shopping/checkout-sessions'){
+        assert.equal(request.method,'POST');assert.deepEqual(body,create);
+        assert.equal(request.headers['idempotency-key'],checkoutKey);
+        return send(201,checkout);
+      }
       assert.equal(path,'/shopping/carts/cart_tea');assert.equal(request.method,'PUT');
       assert.deepEqual(body,replace);
       assert.equal(request.headers['if-match'],'"cart-v1"');
@@ -352,6 +377,7 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   const transport=new SafeHttpsTransport({ca,privateOrigins:[origin,'https://platform.test'],
     portOverrides:{[origin]:port,'https://platform.test':port},lookup:async()=>[{address:'127.0.0.1',family:4}]});
   const f=await fixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport,ucpPlatformProfileUrl:platform});
+  host=f.host;
   f.policy.set('write','allow');
   const context=[...f.loader.entries()].find(entry=>entry.options.name==='example/shop')!.fiber!.ctx;
   const business=f.service.acquireBusiness(context);
@@ -366,10 +392,12 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   assert.deepEqual(value(await business.request({...update,idempotencyKey:replaceKey})),{status:200,etag:'"cart-v2"',body:cart(2)});
   const failure=value(await business.request({...update,idempotencyKey:staleKey}));
   assert.deepEqual(failure,{status:412,body:stale});
+  const draft=value(await business.request({operationRef:ref('create_checkout'),body:create,idempotencyKey:checkoutKey}));
+  assert.equal(draft.status,201);assert.deepEqual(draft.body,checkout);
   assert.equal(peerFailure,undefined);
   assert(discovery.includes('merchant.test/.well-known/poppy.json')&&discovery.includes('merchant.test/.well-known/ucp')
     &&discovery.includes('platform.test/.well-known/ucp'));
-  assert.deepEqual(calls,['POST /shopping/catalog/search','POST /shopping/carts','PUT /shopping/carts/cart_tea','PUT /shopping/carts/cart_tea']);
+  assert.deepEqual(calls,['POST /shopping/catalog/search','POST /shopping/carts','PUT /shopping/carts/cart_tea','PUT /shopping/carts/cart_tea','POST /shopping/checkout-sessions']);
 });
 
 test('only a business order file uses the larger PDF response limit', async t => {
