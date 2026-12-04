@@ -1,11 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { strictJson } from './strict-json.js';
 import { PapError, requirePap } from './errors.js';
-import type { HttpResponse, JsonObject, KeyScope, Subject } from './types.js';
+import type { Company, HttpResponse, JsonObject, KeyScope, Session, Subject } from './types.js';
 export const id = (prefix: string) => `${prefix}_${randomBytes(24).toString('base64url')}`;
 export const sha256 = (value: string | Uint8Array) => createHash('sha256').update(value).digest('base64url');
 export const sha256Hex = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 export const scopeFor = (subject: Subject, accountSlot?: string): KeyScope => ({ owner: subject.binding.ownerRef, company_id: subject.companyId, user_id: subject.userId, ...(accountSlot ? { account_slot: accountSlot } : {}) });
+export function matchesNegotiatedSession(session: Session, company: Company): boolean {
+  const expected = Object.entries(company.extensions ?? {});
+  const actual = session.extensions ?? {};
+  return session.protocolVersion === company.protocolVersion && Object.keys(actual).length === expected.length &&
+    expected.every(([name, version]) => Object.hasOwn(actual, name) && actual[name] === version);
+}
 export function object(value: unknown): JsonObject {
   requirePap(value && typeof value === 'object' && !Array.isArray(value), 'discovery_failed');
   return value as JsonObject;

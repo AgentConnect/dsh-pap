@@ -15,8 +15,10 @@ import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, operationRequestSchema, type PapH
 import type { ProtocolIdentityClient, ProtocolKeyReference, ProtocolSignerLease } from '../src/protocol-adapter.js';
 import type { Company, HttpTransport, KeyRef, KeyScope, PapState, ProductOperationApproval } from '../src/types.js';
 import { PapError, requirePap } from '../src/errors.js';
+import { verifyCompact } from '../src/delegation.js';
+import { jwtParts } from '../src/util.js';
 import { binding, FixtureHost, FixtureTransport, jsonResponse, secrets } from './fixture.js';
-import { operationRef, prepareDiscoveredOperation, publicResponse } from '../src/product-operations.js';
+import { operationRef, prepareDiscoveredOperation, publicOperations, publicResponse } from '../src/product-operations.js';
 import { negotiateUcp } from '../src/ucp.js';
 import { FRONTVIA_CHECKOUT_CONFIRMATION } from '../src/frontvia-checkout.js';
 import { publicResult } from '../src/plugin.js';
@@ -261,7 +263,269 @@ test('negotiated Frontvia prepare uses exact owner consent under allow-all write
   assert.equal(f.transport.calls.filter(call => call.url.endsWith('/prepare')).length,1);
 });
 
-test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalog and Cart peer', async t => {
+for (const mode of ['regular','anonymous'] as const) test(`a merchant version rejection refreshes and requires owner reauthorization for a ${mode} checkout`, async t => {
+  const platform = 'https://platform.test/.well-known/ucp', origin = 'https://shop.example';
+  const discovery = origin + '/.well-known/poppy.json';
+  const endpoint = origin + '/ucp/v1', target = endpoint + '/checkout-sessions';
+  const version = '2026-08-25';
+  let papVersion = '1.0';
+  let advertisesUcp = true;
+  const f = await fixture(t, {autoConnect:true, ucpPlatformProfileUrl:platform});
+  const proofs: {version: string; sid: unknown; userId: unknown; rejected: boolean}[] = [];
+  const body = {line_items:[{item:{id:'catalog-variant'},quantity:1}]};
+  f.transport.override = (url, options) => {
+    const path = new URL(url).pathname;
+    if (path === '/.well-known/poppy.json') return jsonResponse(url, {
+      protocol_version:papVersion, organization:{name:'Shop', domain:'shop.example'},
+      ...(advertisesUcp ? {extensions:{ucp:[{version:'1'}]}} : {apis:[{type:'openapi',url:origin+'/openapi.json'}]}),
+    });
+    if (path === '/.well-known/ucp') return jsonResponse(url, {ucp:{
+      version, services:{'dev.ucp.shopping':[{version, transport:'rest', ...(url === platform ? {} : {endpoint})}]},
+      capabilities:{'dev.ucp.shopping.checkout':[{version}]}, payment_handlers:{},
+    }});
+    if (url !== target) return undefined;
+    const headers = options?.headers ?? {};
+    assert.equal(options?.method,'POST');
+    assert.deepEqual(JSON.parse(options?.body ?? ''),body);
+    const sentVersion = headers['poppy-version']!;
+    assert.equal(headers['poppy-extensions'],'"ucp";v="1"');
+    assert.equal(headers['ucp-agent'],`profile="${platform}"`);
+    assert.equal(headers.authorization,undefined);
+    const compact = headers['poppy-session']!;
+    const session = jwtParts(compact), delegation = jwtParts(session.header.poppy_dlg as string);
+    assert(verifyCompact(session.header.poppy_dlg as string,f.host.identity.jwk));
+    assert(verifyCompact(compact,(delegation.payload.cnf as {jwk:typeof f.host.identity.jwk}).jwk));
+    assert.equal(session.payload.htm,'POST');
+    assert.equal(session.payload.htu,target);
+    const rejected = sentVersion !== papVersion;
+    proofs.push({version:sentVersion,sid:session.payload.sid,userId:session.payload.sub,rejected});
+    if (rejected) return jsonResponse(url, { ucp: { version, status: 'error' },
+      messages: [{ type: 'error', code: 'version_unsupported' }] }, 400);
+    return jsonResponse(url,{id:'draft',continue_url:origin+'/handoff/draft'},201);
+  };
+  const connect = async () => value(await f.execute('pap_connect',{domain:'shop.example'}));
+  const operation = async () => (value(await f.execute('pap_operations')) as unknown as Value[])
+    .find(item=>item.operationId==='create_checkout')!;
+  f.policy.set('write','allow');
+  let earlierWithoutUcp: Value | undefined;
+  if (mode === 'regular') {
+    papVersion = '0.4'; advertisesUcp = false;
+    await connect();
+    earlierWithoutUcp = (value(await f.manager.status()).sessions as Value[])[0]!;
+    papVersion = '1.0'; advertisesUcp = true;
+  }
+  const connected = await connect();
+  const regular = (value(await f.manager.status()).sessions as Value[]).find(item=>!item.staleVersion)!;
+  const original = mode === 'anonymous'
+    ? value(await f.manager.manage({action:'session/connect',companyRef:connected.company.companyRef,mode}))
+    : regular;
+  const {operationRef} = await operation();
+  const enable = (sessionRef: string) => f.manager.manage({action:'operation/enable',operationRef,sessionRef});
+  value(await enable(original.sessionRef));
+  await connect(); // Same-version reconnect preserves the approved write.
+  const request = (idempotencyKey: string) => f.execute('pap_request',{operationRef,body,idempotencyKey});
+  assert.equal(value(await request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f1')).status,201);
+  assert.equal(proofs.length,1);
+
+  const engine = (f.service as unknown as {client:PapClient}).client;
+  assert((await engine.store.read()).companies[connected.company.companyRef]!.expiresAt > Date.now());
+  papVersion = '0.4';
+  const callsBeforeRejection = f.transport.calls.length;
+  const staleRequestKey = '7a66afff-4d4a-4d28-9dfb-247e7e72f7f2';
+  const versionRejected = await request(staleRequestKey);
+  error(versionRejected,'operation_reauthorization_required');
+  if (!versionRejected.ok) {
+    assert.equal(versionRejected.error.businessRequest,'response_received');
+    assert.equal(versionRejected.error.httpStatus,400);
+  }
+  const failureCalls = f.transport.calls.slice(callsBeforeRejection);
+  assert.equal(failureCalls[0]?.url,target);
+  assert.equal(failureCalls[1]?.url,discovery);
+  assert.equal(failureCalls.filter(call=>call.url===target).length,1);
+  assert(failureCalls.slice(1).every(call=>!call.options?.headers?.['poppy-session'] && !call.options?.headers?.authorization));
+  assert.deepEqual(proofs[1],{...proofs[0],rejected:true});
+  const stale = await operation();
+  assert.equal(stale.operationRef,operationRef);
+  assert.equal(stale.enabled,false);
+  assert.equal(stale.unavailableReason,'operation_reauthorization_required');
+  assert.equal(stale.reauthorization,undefined); // Only the owner Remote sees the replacement binding.
+  assert((value(await f.manager.status()).sessions as Value[]).find(item=>item.sessionRef===original.sessionRef)?.staleVersion);
+  const recovery = await f.manager.manage(mode === 'regular'
+    ? {action:'session/reconnect',sessionRef:original.sessionRef}
+    : {action:'session/connect',companyRef:connected.company.companyRef});
+  const current = value(recovery);
+  const ownerCatalog = value(await f.manager.operations()) as unknown as Value[];
+  assert.deepEqual(ownerCatalog.find(item=>item.operationRef===operationRef)?.reauthorization,
+    mode === 'anonymous' ? {anonymousSessionRef:original.sessionRef,scopes:[]} : {sessionRef:current.sessionRef,scopes:[]});
+  assert(!publicOperations(await engine.store.read(),true).some(entry=>(entry as Value).operationRef===operationRef));
+  const rejected = await request(staleRequestKey);
+  error(rejected,'operation_reauthorization_required');
+  if (!rejected.ok) assert.equal(rejected.error.businessRequest,'not_sent');
+  error(await enable(original.sessionRef),'operation_reauthorization_required');
+  const restart = (previousSessionRef: string) => f.manager.manage({action:'operation/restart-anonymous',operationRef,previousSessionRef});
+  if (mode === 'anonymous') {
+    const before = await engine.store.read();
+    error(await enable(current.sessionRef),'permission_denied');
+    error(await f.manager.manage({action:'session/reconnect',sessionRef:original.sessionRef}),'permission_denied');
+    error(await restart(regular.sessionRef),'state_conflict');
+    error(await f.execute('pap_request',{operationRef,action:'operation/restart-anonymous',previousSessionRef:original.sessionRef}),'permission_denied');
+    assert.equal(Object.keys((await engine.store.read()).sessions).length,Object.keys(before.sessions).length);
+  } else {
+    assert(earlierWithoutUcp);
+    const reconnected = value(await f.manager.manage({action:'session/reconnect',sessionRef:original.sessionRef}));
+    assert.equal(reconnected.sessionRef,current.sessionRef);
+    error(await enable(earlierWithoutUcp.sessionRef),'operation_reauthorization_required');
+    assert.equal((await engine.store.read()).product?.operations[operationRef]?.sessionRef,original.sessionRef);
+    value(await f.manager.manage({action:'session/disconnect',sessionRef:original.sessionRef}));
+    error(await request(staleRequestKey),'operation_reauthorization_required');
+  }
+  assert.equal(f.host.sessionCount,2);
+  assert.equal(f.transport.calls.filter(call=>call.url===target).length,2);
+
+  if (mode === 'anonymous') {
+    value(await restart(original.sessionRef));
+    error(await restart(original.sessionRef),'state_conflict');
+    const state = await engine.store.read();
+    const old = state.sessions[original.sessionRef]!;
+    const replacement = state.sessions[state.product!.operations[operationRef]!.sessionRef]!;
+    assert.equal(state.subjects[replacement.subjectRef]?.mode,'anonymous');
+    assert.equal(replacement.accountSlot,undefined);
+    assert.notEqual(replacement.subjectRef,old.subjectRef);
+    assert.equal(Object.values(state.sessions).filter(session=>session.subjectRef===old.subjectRef).length,1);
+    assert.notEqual(state.subjects[replacement.subjectRef]?.userId,state.subjects[state.sessions[current.sessionRef]!.subjectRef]?.userId);
+  } else {
+    value(await enable(current.sessionRef));
+  }
+  assert.equal((await operation()).unavailableReason,undefined);
+  f.policy.set('write','ask');
+  const resumed = request(staleRequestKey);
+  await untilConsent(f);
+  assert.equal(proofs.length,2);
+  f.consent.approve();
+  assert.deepEqual(value(await resumed),{status:201,body:{id:'draft',continue_url:origin+'/handoff/draft'}});
+  assert.deepEqual(proofs.map(proof=>[proof.version,proof.rejected]),[['1.0',false],['1.0',true],['0.4',false]]);
+  assert.notEqual(proofs[0]?.sid,proofs[2]?.sid);
+  if (mode === 'anonymous') {
+    assert.notEqual(proofs[0]?.userId,proofs[2]?.userId);
+    value(await f.manager.manage({action:'operation/disable',operationRef}));
+    error(await restart(original.sessionRef),'permission_denied');
+  } else {
+    assert.equal(proofs[0]?.userId,proofs[2]?.userId);
+  }
+});
+
+test('a pending checkout version recovery keeps the newer explicit Company discovery', async t => {
+  const origin = 'https://shop.example';
+  const businessProfile = origin + '/.well-known/ucp';
+  const platform = 'https://platform.test/.well-known/ucp';
+  const endpoint = origin + '/ucp/v1';
+  const target = endpoint + '/checkout-sessions';
+  const version = '2026-08-25';
+  const f = await fixture(t, { autoConnect: true, ucpPlatformProfileUrl: platform });
+  const connect = () => f.execute('pap_connect', { domain: 'shop.example' });
+  let papVersion = '1.0';
+  let pauseBusinessProfile = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const refreshStarted = new Promise<void>(resolve => entered = resolve);
+  const refreshGate = new Promise<void>(resolve => release = resolve);
+  const sentVersions: string[] = [];
+  f.transport.override = (url, options) => {
+    if (url === origin + '/.well-known/poppy.json') return jsonResponse(url, {
+      protocol_version: papVersion, organization: { name: 'Shop', domain: 'shop.example' }, extensions: { ucp: [{ version: '1' }] },
+    });
+    if (url === businessProfile || url === platform) {
+      const profile = jsonResponse(url, { ucp: {
+        version, services: { 'dev.ucp.shopping': [{ version, transport: 'rest', ...(url === platform ? {} : { endpoint }) }] },
+        capabilities: { 'dev.ucp.shopping.checkout': [{ version }] }, payment_handlers: {},
+      } });
+      if (url === businessProfile && pauseBusinessProfile) {
+        pauseBusinessProfile = false;
+        assert.equal(options?.headers?.['poppy-session'], undefined);
+        entered();
+        return refreshGate.then(() => profile);
+      }
+      return profile;
+    }
+    if (url !== target) return undefined;
+    const headers = options?.headers ?? {};
+    assert.equal(options?.method, 'POST');
+    assert.equal(jwtParts(headers['poppy-session']!).payload.htu, target);
+    sentVersions.push(headers['poppy-version']!);
+    if (headers['poppy-version'] !== '0.4') return jsonResponse(url, { ucp: { version, status: 'error' },
+      messages: [{ type: 'error', code: 'version_unsupported' }] }, 400);
+    return jsonResponse(url, { id: 'draft', continue_url: origin + '/handoff/draft' }, 201);
+  };
+  f.policy.set('write', 'allow');
+  const { company } = value(await connect());
+  const sessions = async () => value(await f.manager.status()).sessions as Value[];
+  const original = (await sessions())[0]!;
+  const checkout = (value(await f.manager.operations()) as unknown as Value[]).find(item => item.operationId === 'create_checkout')!;
+  const enable = (sessionRef: string) => f.manager.manage({ action: 'operation/enable', operationRef: checkout.operationRef, sessionRef });
+  value(await enable(original.sessionRef));
+  const request = () => f.execute('pap_request', { operationRef: checkout.operationRef,
+    body: { line_items: [{ item: { id: 'catalog-variant' }, quantity: 1 }] }, idempotencyKey: '7a66afff-4d4a-4d28-9dfb-247e7e72f7f1' });
+
+  pauseBusinessProfile = true;
+  const rejected = request();
+  try {
+    await Promise.race([refreshStarted, rejected.then(() => { throw new Error('Checkout returned before its recovery reached discovery'); })]);
+    assert.deepEqual(sentVersions, ['1.0']);
+    papVersion = '0.4';
+    assert.equal(value(await connect()).company.companyRef, company.companyRef);
+    const replacement = (await sessions()).find(session => session.sessionRef !== original.sessionRef && !session.staleVersion)!;
+    assert(replacement);
+    value(await enable(replacement.sessionRef));
+    assert.deepEqual(sentVersions, ['1.0']);
+
+    release();
+    error(await rejected, 'version_unsupported');
+    assert.equal((await sessions()).find(session => session.sessionRef === replacement.sessionRef)?.staleVersion, undefined);
+    assert.deepEqual(sentVersions, ['1.0']);
+    assert.equal(value(await request()).status, 201);
+    assert.deepEqual(sentVersions, ['1.0', '0.4']);
+  } finally {
+    release();
+    await rejected;
+  }
+});
+
+test('PAP reconnect keeps an account-bound permission scoped to the original account', async t => {
+  const f = await fixture(t,{mode:'account'});
+  const {company,account,pending,operation:read,engine} = await accountConnection(f);
+  const catalog = async () => value(await f.manager.operations()) as unknown as Value[];
+  const write = (await catalog()).find(item=>item.path==='/api/cart'&&item.method==='POST')!;
+  const enable = (sessionRef: string, scopes: string[]) => f.manager.manage({action:'operation/enable',operationRef:write.operationRef,sessionRef,scopes});
+  value(await enable(account.sessionRef,['orders:read']));
+  f.transport.override = url => url.endsWith('/.well-known/poppy.json') ? jsonResponse(url,{
+    protocol_version:'0.4',organization:{name:'Fixture Shop',domain:'shop.example'},apis:[{type:'openapi',url:'https://shop.example/openapi.json'}],
+    auth:{issuer:f.transport.issuer,scopes:{'orders:read':'Orders'}},
+  }) : undefined;
+  const discovered = value(await f.manager.manage({action:'company/discover',domain:'shop.example'}));
+  assert.equal(discovered.companyRef,company.companyRef);
+  const signedOut = value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef}));
+  const afterConnect = await engine.store.read();
+  assert.equal(afterConnect.product?.operations[read.operationRef]?.sessionRef,account.sessionRef);
+  assert.equal(afterConnect.product?.operations[write.operationRef]?.sessionRef,account.sessionRef);
+  assert.equal(afterConnect.sessions[signedOut.sessionRef]?.protocolVersion,'0.4');
+  assert.deepEqual((await catalog()).find(item=>item.operationRef===write.operationRef)?.reauthorization,{scopes:['orders:read']});
+  error(await enable(signedOut.sessionRef,[]),'permission_denied');
+  const reconnect = () => f.manager.manage({action:'session/reconnect',sessionRef:account.sessionRef});
+  const current = value(await reconnect());
+  assert.equal(value(await reconnect()).sessionRef,current.sessionRef);
+  const afterReconnect = await engine.store.read();
+  assert.equal(afterReconnect.sessions[current.sessionRef]?.subjectRef,afterConnect.sessions[account.sessionRef]?.subjectRef);
+  assert.equal(afterReconnect.sessions[current.sessionRef]?.accountSlot,pending.accountSlot);
+  assert.deepEqual((await catalog()).find(item=>item.operationRef===write.operationRef)?.reauthorization,
+    {sessionRef:current.sessionRef,scopes:['orders:read']});
+  error(await enable(current.sessionRef,[]),'permission_denied');
+  value(await enable(current.sessionRef,['orders:read']));
+  assert.equal((await engine.store.read()).product?.operations[write.operationRef]?.sessionRef,current.sessionRef);
+  assert.equal((await catalog()).find(item=>item.operationRef===write.operationRef)?.reauthorization,undefined);
+  assert.equal(f.transport.calls.filter(call=>call.url.endsWith('/api/cart')&&call.options?.method==='POST').length,0);
+});
+
+for (const papVersion of ['0.4', '1.0']) test(`PAP ${papVersion} business client signs Catalog, Cart and Checkout requests to an HTTPS UCP peer`, async t => {
   const root=await mkdtemp(join(tmpdir(),'pap-ucp-peer-'));
   const key=join(root,'tls.key'),cert=join(root,'tls.crt');
   t.after(()=>rm(root,{recursive:true,force:true}));
@@ -271,6 +535,7 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   const spec=`https://ucp.dev/${version}`;
   const capabilities={
     'dev.ucp.shopping.catalog.search':[{version,spec:spec+'/specification/shopping/catalog/',schema:spec+'/schemas/shopping/catalog_search.json'}],
+    'dev.ucp.shopping.checkout':[{version,spec:spec+'/specification/shopping/checkout/',schema:spec+'/schemas/shopping/checkout.json'}],
     'dev.ucp.shopping.cart':[{version,spec:spec+'/specification/shopping/cart/',schema:spec+'/schemas/shopping/cart.json'}],
   };
   const shopping={version,transport:'rest',spec:spec+'/specification/overview/',schema:spec+'/services/shopping/rest.openapi.json'};
@@ -281,13 +546,17 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   const createKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f1';
   const replaceKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f2';
   const staleKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f3';
+  const checkoutKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f4';
+  const checkout={ucp:{version,status:'success',capabilities,payment_handlers:{}},id:'checkout_tea',
+    status:'requires_escalation',continue_url:origin+'/checkout/handoff'};
   const cart=(quantity:number)=>{
     const totals=[{type:'subtotal',display_text:'Subtotal',amount:800*quantity},{type:'total',display_text:'Total',amount:800*quantity}];
     return {ucp:{version,status:'success',capabilities},id:'cart_tea',currency:'USD',
       line_items:[{id:'line_tea',item:{id:'variant_tea',title:'Tea',price:800},quantity,totals}],totals};
   };
   const stale={ucp:{version,status:'error'},messages:[{type:'error',code:'stale_cart',content:'Cart has changed.'}]};
-  const calls:string[]=[],discovery:string[]=[],requestIds=new Set<string>();
+  const calls:string[]=[],discovery:string[]=[],requestIds=new Set<string>(), proofIds=new Set<unknown>();
+  let host:FixtureHost, sessionId:unknown;
   let etag='"cart-v1"';
   let peerFailure:unknown;
   const server=https.createServer({key:await readFile(key),cert:ca},async(request,response)=>{
@@ -304,16 +573,29 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
           return send(200,{ucp:{version,capabilities,payment_handlers:{},
             services:{'dev.ucp.shopping':[shopping]}}});
         if(path==='/.well-known/poppy.json')
-          return send(200,{protocol_version:'1.0',organization,extensions:{ucp:[{version:'1'}]}});
+          return send(200,{protocol_version:papVersion,organization,extensions:{ucp:[{version:'1'}]}});
         if(path==='/.well-known/ucp')return send(200,{ucp:{version,capabilities,payment_handlers:{},
           services:{'dev.ucp.shopping':[{...shopping,endpoint:origin+'/shopping'}]}}});
         return send(404,{});
       }
       calls.push(request.method+' '+path);
-      assert.equal(request.headers['poppy-version'],'1.0');
+      assert.equal(request.headers['poppy-version'],papVersion);
       assert.equal(request.headers['poppy-extensions'],'"ucp";v="1"');
       assert.equal(request.headers['ucp-agent'],`profile="${platform}"`);
-      assert.equal(typeof request.headers['poppy-session'],'string');
+      const compact=request.headers['poppy-session'];
+      assert(typeof compact==='string');
+      const session=jwtParts(compact), delegation=jwtParts(session.header.poppy_dlg as string);
+      assert(verifyCompact(session.header.poppy_dlg as string,host.identity.jwk));
+      assert(verifyCompact(compact,(delegation.payload.cnf as {jwk:typeof host.identity.jwk}).jwk));
+      assert.equal(session.payload.iss,binding.clientId);
+      assert.equal(session.payload.aud,origin);
+      assert.equal(session.payload.htm,request.method);
+      assert.equal(session.payload.htu,origin+path);
+      assert.equal(Object.hasOwn(session.payload,'ath'),false);
+      sessionId ??= session.payload.sid;
+      assert.equal(session.payload.sid,sessionId);
+      assert(typeof session.payload.jti==='string'&&!proofIds.has(session.payload.jti));
+      proofIds.add(session.payload.jti);
       assert.equal(request.headers.authorization,undefined);
       assert.equal(request.headers['content-type'],'application/json');
       const requestId=request.headers['request-id'];
@@ -334,6 +616,11 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
         assert.equal(request.headers['idempotency-key'],createKey);
         return send(201,cart(1),etag);
       }
+      if(path==='/shopping/checkout-sessions'){
+        assert.equal(request.method,'POST');assert.deepEqual(body,create);
+        assert.equal(request.headers['idempotency-key'],checkoutKey);
+        return send(201,checkout);
+      }
       assert.equal(path,'/shopping/carts/cart_tea');assert.equal(request.method,'PUT');
       assert.deepEqual(body,replace);
       assert.equal(request.headers['if-match'],'"cart-v1"');
@@ -352,6 +639,7 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   const transport=new SafeHttpsTransport({ca,privateOrigins:[origin,'https://platform.test'],
     portOverrides:{[origin]:port,'https://platform.test':port},lookup:async()=>[{address:'127.0.0.1',family:4}]});
   const f=await fixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport,ucpPlatformProfileUrl:platform});
+  host=f.host;
   f.policy.set('write','allow');
   const context=[...f.loader.entries()].find(entry=>entry.options.name==='example/shop')!.fiber!.ctx;
   const business=f.service.acquireBusiness(context);
@@ -366,10 +654,12 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   assert.deepEqual(value(await business.request({...update,idempotencyKey:replaceKey})),{status:200,etag:'"cart-v2"',body:cart(2)});
   const failure=value(await business.request({...update,idempotencyKey:staleKey}));
   assert.deepEqual(failure,{status:412,body:stale});
+  const draft=value(await business.request({operationRef:ref('create_checkout'),body:create,idempotencyKey:checkoutKey}));
+  assert.equal(draft.status,201);assert.deepEqual(draft.body,checkout);
   assert.equal(peerFailure,undefined);
   assert(discovery.includes('merchant.test/.well-known/poppy.json')&&discovery.includes('merchant.test/.well-known/ucp')
     &&discovery.includes('platform.test/.well-known/ucp'));
-  assert.deepEqual(calls,['POST /shopping/catalog/search','POST /shopping/carts','PUT /shopping/carts/cart_tea','PUT /shopping/carts/cart_tea']);
+  assert.deepEqual(calls,['POST /shopping/catalog/search','POST /shopping/carts','PUT /shopping/carts/cart_tea','PUT /shopping/carts/cart_tea','POST /shopping/checkout-sessions']);
 });
 
 test('only a business order file uses the larger PDF response limit', async t => {

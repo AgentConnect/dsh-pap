@@ -1,4 +1,4 @@
-# DSH PAP：DeepSeek Harness 的 PAP 0.3 客户端
+# DSH PAP：DeepSeek Harness 的 PAP 1.0 和 0.4 客户端
 
 域名自动接入和单次操作确认需要同一 Host 中的 `@agent-network-protocol/dsh-anp-identity >=0.1.14`。该 peer 对纯库用途是可选依赖，但域名插件必须具备新版 Host 授权接口。本版仅提供“已发现只读自动访问、写操作由用户批准一次”的模式，不包含全量写权限或聊天切换全局写模式的设置。
 
@@ -11,13 +11,18 @@
 操作。已安装的业务消费者可仅在协商后的 Complete 操作携带
 base64url `checkoutConfirmation`，PAP 将该确认帧纳入本次授权的请求。
 
+客户端接受 PAP 1.x 和 0.4 发现档案，选择商家在同一主机公布的最新兼容协议，并将版本固定在 Session 中。
+商家仅发布 PAP 0.4 时，客户端逐请求签发 `Poppy-Session` 并发送 `Poppy-Version: 0.4`。
+商家切换协议版本后，请在「PAP 连接」重新连接并重新允许普通会话的操作，确认时保留原买家身份、账户和权限范围。匿名操作需要确认新建匿名身份并重新允许该操作。请求继续受统一策略约束。
+商家允许未登录的 PAP 买家结算时，请求携带签名的 `Poppy-Session`，无需 OAuth 令牌。账号访问仍需商家授权。
+
 ## 与 ANP、MCP 的关系
 
 | 协议 | 采用的身份认证方式 | 组件 |
 | --- | --- | --- |
 | ANP | `did:wba` 身份 + 逐请求 HTTP 签名 | [dsh-anp](https://github.com/agent-network-protocol/dsh-anp) |
 | MCP | CIMD/JWKS + `private_key_jwt` + `client_credentials` | [DSH MCP Host](https://github.com/AgentConnect/dsh-harness-identity) |
-| **PAP 0.3** | 本地身份签发 Delegation，使用 `Poppy-Session`；账户授权单独处理 | **本仓库** |
+| **PAP 1.0 / 0.4** | 本地身份签发 Delegation，使用 `Poppy-Session`；账户授权单独处理 | **本仓库** |
 
 共享的是本地身份和签名底座，**不是**同一个可在三种协议间复用的 Token。Agent／Delegation／DPoP 私钥由本地 [ANP Identity](https://github.com/agent-network-protocol/anp-identity) 管理，不托管在本插件或远端服务。
 

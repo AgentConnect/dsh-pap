@@ -4,11 +4,11 @@ Version 0.2.2 lets an authorized business plugin download a purchased PDF throug
 
 Domain automatic access and exact-operation confirmation require `@agent-network-protocol/dsh-anp-identity >=0.1.18` in the same Host. The identity peer is optional for library-only use, but the domain plugin must have the new Host consent API. The supported policy is automatic discovered reads plus owner-approved one-shot writes; there is no full-write or chat-controlled global write setting in this release.
 
-**A PAP 1.0 client for DeepSeek Harness (DSH), powered by a reusable, locally held agent identity.**
+**A PAP 1.0 and 0.4 client for DeepSeek Harness (DSH), powered by a reusable, locally held agent identity.**
 
 English | [简体中文](README.zh-CN.md)
 
-[PAP 1.0 specification](https://personalagentprotocol.org/docs/1.0/spec) · [Shared identity](https://github.com/agent-network-protocol/anp-identity) · [Service Agent demo](https://github.com/AgentConnect/service-agent) · [Apache-2.0](LICENSE)
+[PAP 1.0 specification](https://personalagentprotocol.org/docs/1.0/spec) · [PAP 0.4 specification](https://personalagentprotocol.org/docs/0.4/spec) · [Shared identity](https://github.com/agent-network-protocol/anp-identity) · [Service Agent demo](https://github.com/AgentConnect/service-agent) · [Apache-2.0](LICENSE)
 
 When both UCP profiles declare `com.frontvia.shopping.checkout_confirmation`
 as an extension of Checkout, PAP discovers fixed Frontvia purchase-preparation
@@ -26,7 +26,7 @@ PAP is one of three complementary paths in the shared-identity system:
 | --- | --- | --- |
 | **ANP** | Published `did:wba` identity; per-request HTTP signatures | [dsh-anp](https://github.com/agent-network-protocol/dsh-anp) |
 | **MCP** | CIMD/JWKS client metadata; `private_key_jwt` and policy-approved `client_credentials` OAuth | [DSH MCP Host](https://github.com/AgentConnect/dsh-harness-identity) |
-| **PAP 1.0** | Identity-signed Delegation and per-request `Poppy-Session`, with optional separate account authorization | **This plugin** |
+| **PAP 1.0 / 0.4** | Identity-signed Delegation and per-request `Poppy-Session`, with optional separate account authorization | **This plugin** |
 
 One local identity anchors these protocol-specific credentials. **A PAP Session is not an MCP access token, and neither bypasses Company policy or account permissions.** Private signing keys stay with the local [ANP Identity](https://github.com/agent-network-protocol/anp-identity) Host, not with dsh-pap or a remote Company.
 
@@ -220,10 +220,20 @@ Failed `pap_request` results add `phase` and `businessRequest`: `not_sent` means
 
 Identity 0.1.15 provides `protocol_permissions` and `identity_settings` for owner-confirmed persistent settings changes from the Agent. A fresh explicit `pap_connect` adopts the saved default identity/epoch without deleting stored sessions or credentials; in-flight requests keep their old engine/identity fences. Configuration approval does not approve a business request or grant generic signing.
 
-### PAP 1.0 and UCP candidate support
+### PAP discovery and UCP support
 
-The client accepts PAP 1.0 discovery and pins the extension set to each Session.
-Requests carry `Poppy-Version: 1.0`. Callers cannot override protocol headers.
+The client accepts PAP 1.x and 0.4 discovery documents and selects the newest
+compatible version advertised on the Company's host. It sends `Poppy-Version: 1.0` for 1.x
+Companies or `Poppy-Version: 0.4` for an advertised 0.4 Company. Each Session
+pins its version and extension set. When the selected version changes, open
+a new Session before dispatching a request. Callers cannot override protocol headers.
+In **PAP Connections**, reconnect a regular Session and authorize its operation again.
+The original user, account and scope are retained. For an anonymous operation, choose
+to create a fresh anonymous identity and authorize the operation explicitly. The shared
+policy still governs each new request.
+When the merchant offers Checkout to signed-out PAP buyers, the client sends
+`Poppy-Session` without an OAuth access token. Account access still requires
+the merchant's authorization.
 
 Set the Host/plugin `ucpPlatformProfileUrl` to a stable product-level HTTPS profile
 that declares the dated `2026-08-25` capabilities. It is intentionally unset by

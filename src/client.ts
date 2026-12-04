@@ -11,11 +11,11 @@ import { PapError, requirePap, type PapAuthHint } from './errors.js';
 import type { PapHostOptions, PapSigningLease } from './host.js';
 import { PapStore } from './store.js';
 import { DelegationAttemptFailure, newDelegation, thumbprint, verifyCompact } from './delegation.js';
-import { isOrderPdfRoute, operationRef } from './product-operations.js';
+import { findOperation, isOrderPdfRoute, operationRef } from './product-operations.js';
 import { POPPY_APPROVAL, approvalHeader, isOperationsRoute, type OperationChallenge } from './operations-approval.js';
 import { SafeHttpsTransport } from './network.js';
 import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, Operation, PapState, Session, Subject } from './types.js';
-import { httpsUrl, htu, id, isPapLoopbackRedirect, jwtParts, matchedRoute, parseJson, scopeFor, sha256 } from './util.js';
+import { httpsUrl, htu, id, isPapLoopbackRedirect, jwtParts, matchedRoute, matchesNegotiatedSession, parseJson, scopeFor, sha256 } from './util.js';
 
 function secureEqual(a: unknown, b: string): boolean {
   return typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -70,16 +70,26 @@ export class PapClient {
   close(): void { this.closed = true; for (const waiter of this.cooldownWaiters) waiter.controller.abort(new PapError('disconnected')); for (const active of this.abortedSessions.values()) for (const controller of active) controller.abort(); this.options.identityHost.dispose?.(); }
   async recover(): Promise<void> { await this.store.recover(); }
   async resolvePapCompany(domain: string): Promise<{ companyRef: string; companyId: string; name: string; authMode: Company['authMode']; scopes: string[]; ucpCapabilities?: string[]; ucpFulfillmentParents?: string[] }> {
+    const company = await this.discoverCompany(domain);
+    return { companyRef: company.ref, companyId: company.companyId, name: company.name, authMode: company.authMode, scopes: company.scopes, ...(company.ucp ? {ucpCapabilities:company.ucp.capabilities, ucpFulfillmentParents:company.ucp.fulfillmentParents} : {}) };
+  }
+  private async discoverCompany(domain: string, expected?: Company): Promise<Company> {
     // Failed discovery never commits or erases a previous issuer.
     const discovered = await this.discovery.resolve(domain);
-    const company = await this.store.transaction(state => {
-      const previous = Object.values(state.companies).find(x => x.domain === discovered.domain && x.companyId === discovered.companyId);
+    return this.store.transaction(state => {
+      if (expected) {
+        const current = this.company(state, expected.ref);
+        // An explicit discovery may have published a newer profile while this refresh was pending.
+        if (current.generation !== expected.generation) return current;
+        requirePap(discovered.domain === current.domain && discovered.companyId === current.companyId, 'namespace_changed');
+      }
+      const previous = expected ??
+        Object.values(state.companies).find(x => x.domain === discovered.domain && x.companyId === discovered.companyId);
       if (previous) discovered.ref = previous.ref;
       discovered.generation = state.generation + 1;
       state.companies[discovered.ref] = discovered;
       return discovered;
     });
-    return { companyRef: company.ref, companyId: company.companyId, name: company.name, authMode: company.authMode, scopes: company.scopes, ...(company.ucp ? {ucpCapabilities:company.ucp.capabilities, ucpFulfillmentParents:company.ucp.fulfillmentParents} : {}) };
   }
   async getOrCreatePapUser(companyRef: string, mode: 'regular' | 'anonymous' = 'regular', agent = false): Promise<{ subjectRef: string }> {
     requirePap(mode === 'regular' || mode === 'anonymous', 'permission_denied');
@@ -88,21 +98,60 @@ export class PapClient {
       let subject = Object.values(state.subjects).find(x => x.companyRef === companyRef && x.companyId === company.companyId && sameBinding(x, this.options) && mode !== 'anonymous' && x.mode === mode && Boolean(x.agentId) === agent);
       if (!subject) {
         const sameUser = mode === 'regular' ? Object.values(state.subjects).find(x => x.companyId === company.companyId && sameBinding(x, this.options) && x.mode === 'regular') : undefined;
-        subject = { ref: id('subj'), companyRef, companyId: company.companyId, binding: this.options.binding, mode, userId: sameUser?.userId ?? id('usr'), ...(agent ? { agentId: id('agt') } : {}) };
-        state.subjects[subject.ref] = subject;
+        subject = this.newSubject(state, company, mode, agent, sameUser?.userId);
       }
       return { subjectRef: subject.ref };
     });
   }
+  private newSubject(state: PapState, company: Company, mode: Subject['mode'], agent: boolean, userId = id('usr')): Subject {
+    const subject: Subject = { ref: id('subj'), companyRef: company.ref, companyId: company.companyId,
+      binding: this.options.binding, mode, userId, ...(agent ? { agentId: id('agt') } : {}) };
+    state.subjects[subject.ref] = subject;
+    return subject;
+  }
+  private newSession(state: PapState, subject: Subject, accountSlot?: string): Session {
+    requirePap(!accountSlot || subject.mode === 'regular', 'permission_denied');
+    requirePap(subject.mode !== 'anonymous' || !Object.values(state.sessions).some(x => x.subjectRef === subject.ref), 'permission_denied');
+    if (accountSlot) requirePap(Object.values(state.grants).some(x => this.sameUser(state, x.subjectRef, subject) && x.accountSlot === accountSlot && x.status === 'active'), 'reauthorization_required');
+    const company = this.company(state, subject.companyRef);
+    const session: Session = { protocolVersion: company.protocolVersion, extensions: structuredClone(company.extensions ?? {}), ref: id('sesref'), subjectRef: subject.ref, sid: id('ses'), generation: 1, connected: true, ...(accountSlot ? { accountSlot } : {}) };
+    state.sessions[session.ref] = session;
+    return session;
+  }
   async openPapSession(subjectRef: string, accountSlot?: string): Promise<{ sessionRef: string }> {
+    return this.store.transaction(state => ({ sessionRef: this.newSession(state, this.subject(state, subjectRef), accountSlot).ref }));
+  }
+  async reconnectPapSession(sessionRef: string, check: () => void): Promise<{ sessionRef: string }> {
     return this.store.transaction(state => {
-      const subject = this.subject(state, subjectRef);
-      requirePap(!accountSlot || subject.mode === 'regular', 'permission_denied');
-      requirePap(subject.mode !== 'anonymous' || !Object.values(state.sessions).some(x => x.subjectRef === subjectRef), 'permission_denied');
-      if (accountSlot) requirePap(Object.values(state.grants).some(x => this.sameUser(state, x.subjectRef, subject) && x.accountSlot === accountSlot && x.status === 'active'), 'reauthorization_required');
+      check();
+      const previous = state.sessions[sessionRef];
+      requirePap(previous, 'disconnected');
+      const subject = this.subject(state, previous.subjectRef);
       const company = this.company(state, subject.companyRef);
-      const session: Session = { protocolVersion: company.protocolVersion, extensions: structuredClone(company.extensions ?? {}), ref: id('sesref'), subjectRef, sid: id('ses'), generation: 1, connected: true, ...(accountSlot ? { accountSlot } : {}) };
-      state.sessions[session.ref] = session; return { sessionRef: session.ref };
+      requirePap(subject.mode === 'regular' && previous.protocolVersion !== company.protocolVersion, 'permission_denied');
+      const existing = Object.values(state.sessions).find(session => session.connected && session.subjectRef === subject.ref &&
+        session.accountSlot === previous.accountSlot && matchesNegotiatedSession(session, company));
+      return { sessionRef: (existing ?? this.newSession(state, subject, previous.accountSlot)).ref };
+    });
+  }
+  /** An explicit owner approval for a fresh anonymous session. No prior identity or account authority is carried. */
+  async restartAnonymousOperation(reference: string, previousSessionRef: string, check: () => void): Promise<{ operationRef: string; enabled: true }> {
+    return this.store.transaction(state => {
+      check();
+      const product = state.product;
+      const approval = product?.operations[reference];
+      requirePap(product && approval && !product.disabled?.includes(reference), 'permission_denied');
+      requirePap(approval.sessionRef === previousSessionRef, 'state_conflict');
+      const previous = state.sessions[previousSessionRef];
+      requirePap(previous?.connected && !previous.accountSlot, 'disconnected');
+      const subject = this.subject(state, previous.subjectRef);
+      const { company, route } = findOperation(state, reference);
+      requirePap(subject.mode === 'anonymous' && subject.companyRef === company.ref && !approval.scopes.length &&
+        previous.protocolVersion !== company.protocolVersion, 'permission_denied');
+      const replacement = this.newSession(state, this.newSubject(state, company, 'anonymous', Boolean(subject.agentId)));
+      product.operations[reference] = { companyRef: company.ref, method: route.method, template: route.template,
+        resource: route.resource, sessionRef: replacement.ref, scopes: [], generation: state.generation + 1 };
+      return { operationRef: reference, enabled: true };
     });
   }
   private company(state: PapState, ref: string): Company {
@@ -125,14 +174,14 @@ export class PapClient {
   private session(state: PapState, ref: string): Session {
     const session = state.sessions[ref]; requirePap(session?.connected, 'disconnected'); this.subject(state, session.subjectRef); return session;
   }
-  private async ensureCompanyFresh(subjectRef: string): Promise<void> {
+  private async ensureCompanyFresh(subjectRef: string, force = false): Promise<void> {
     const state = await this.store.read(); const subject = this.subject(state, subjectRef); const company = this.company(state, subject.companyRef);
-    if (company.expiresAt > this.clock()) return;
+    if (!force && company.expiresAt > this.clock()) return;
     const discoveryDomain=company.discoveryOrigin?new URL(company.discoveryOrigin).host:company.domain;
-    const existing = this.discoveryFlights.get(discoveryDomain); if (existing) return existing;
-    const flight = this.resolvePapCompany(discoveryDomain).then(result => { requirePap(result.companyId === company.companyId, 'namespace_changed'); });
-    this.discoveryFlights.set(discoveryDomain, flight);
-    try { await flight; } finally { if (this.discoveryFlights.get(discoveryDomain) === flight) this.discoveryFlights.delete(discoveryDomain); }
+    const existing = this.discoveryFlights.get(company.ref); if (existing) return existing;
+    const flight = this.discoverCompany(discoveryDomain, company).then(() => undefined);
+    this.discoveryFlights.set(company.ref, flight);
+    try { await flight; } finally { if (this.discoveryFlights.get(company.ref) === flight) this.discoveryFlights.delete(company.ref); }
   }
   private async lease(subject: Subject, purpose: 'pap_session' | 'pap_account', resource: string, destination?: string, requestedScopes: readonly string[] = []): Promise<PapSigningLease> {
     requirePap(!this.closed, 'disconnected');
@@ -243,6 +292,9 @@ export class PapClient {
       await this.awaitCooldown(resourceCooldownKey(initialCompany.companyId, initialRoute.resource), waitContext);
       await this.ensureCompanyFresh(initialSession.subjectRef);
       const state = await this.store.read(); const session = this.session(state, sessionRef); const subject = this.subject(state, session.subjectRef); const company = this.company(state, subject.companyRef);
+      const bound = reference !== undefined && state.product?.operations[reference]?.sessionRef === sessionRef;
+      requirePap((company.protocolVersion === '0.4' || company.protocolVersion === '1.0') &&
+        session.protocolVersion === company.protocolVersion, bound ? 'operation_reauthorization_required' : 'version_unsupported');
       const method = (frozen.method ?? 'GET').toUpperCase(); const url = httpsUrl(frozen.url).href;
       requirePap(/^[A-Z]+$/.test(method), 'unsafe_destination');
       const reserved = [...company.sources.map(x => x.url), company.metadata?.token_endpoint, company.metadata?.authorization_endpoint, company.metadata?.revocation_endpoint, company.metadata?.pushed_authorization_request_endpoint].filter((x): x is string => Boolean(x));
@@ -270,7 +322,6 @@ export class PapClient {
         requirePap(shared?.refreshToken && !retriedToken, 'reauthorization_required');
         await this.refreshAccountGrant(shared.ref, sessionRef, route.resource); retriedToken = true; continue;
       }
-      requirePap(session.protocolVersion === '1.0' && company.protocolVersion === '1.0', 'version_unsupported');
       if (route.channel === 'ucp') requirePap(session.extensions?.ucp === '1' && company.ucp && this.options.ucpPlatformProfileUrl, 'unsupported_profile');
       if (!session.accountSlot) requirePap(!accountContext, 'reauthorization_required');
       if (grant) {
@@ -352,7 +403,26 @@ export class PapClient {
       if (response.status >= 300 && response.status < 400) throw new PapError('redirect_blocked');
       if (response.status === 429) { const limited = await this.store.read(); throw cooldownError(limited, cooldownKey, this.clock()); }
       const failure = protocolFailure(response, company, route.resource, grant?.tokenType, route.channel); const error = failure.code;
-      if (error === 'version_unsupported') throw new PapError('version_unsupported');
+      if (error === 'version_unsupported') {
+        if (response.status !== 400) throw new PapError('version_unsupported');
+        // Refresh the public profile immediately, but leave rejected operations to the owner to reauthorize.
+        try { await this.ensureCompanyFresh(subject.ref, true); }
+        catch (failure) {
+          if (failure instanceof PapError && failure.code === 'namespace_changed') {
+            await this.store.transaction(current => {
+              const cached = current.companies[company.ref];
+              if (cached?.generation === company.generation) cached.expiresAt = 0;
+            });
+            throw failure;
+          }
+          throw new PapError('version_unsupported');
+        }
+        const current = await this.store.read();
+        const updated = this.company(current, subject.companyRef);
+        const stillBound = reference !== undefined && current.product?.operations[reference]?.sessionRef === sessionRef;
+        throw new PapError(stillBound && updated.protocolVersion !== session.protocolVersion
+          ? 'operation_reauthorization_required' : 'version_unsupported');
+      }
       if (error === 'session_ended') {
         if (retriedSession) throw new PapError('session_ended'); retriedSession = true;
         await this.store.transaction(current => { const value = this.session(current, sessionRef); requirePap(value.generation === session.generation, 'state_conflict'); value.sid = id('ses'); value.generation++; });

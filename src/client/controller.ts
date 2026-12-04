@@ -2,12 +2,13 @@ import { z } from 'zod';
 import type { PapManagementRequest } from '../product-api.js';
 const reference = z.object({ storeId:z.string(),identityId:z.string(),did:z.string() });
 const company = z.object({ companyRef:z.string(),name:z.string(),authMode:z.enum(['no_as','account','disabled']),scopes:z.array(z.string()) });
-const session = z.object({ sessionRef:z.string(),companyRef:z.string().optional(),connected:z.boolean(),account:z.boolean(),accountSlot:z.string().optional() });
+const session = z.object({ sessionRef:z.string(),companyRef:z.string().optional(),connected:z.boolean(),account:z.boolean(),accountSlot:z.string().optional(),staleVersion:z.boolean().optional(),anonymous:z.boolean().optional() });
 const account = z.object({ accountSlot:z.string(),companyRef:z.string().optional(),status:z.string(),scopes:z.array(z.string()),canRefresh:z.boolean().default(false) });
 const pending = z.object({ transactionRef:z.string(),accountSlot:z.string(),companyRef:z.string().optional(),expiresAt:z.number() });
 const hint=z.object({operationRef:z.string(),scheme:z.enum(['Bearer','DPoP']),scope:z.array(z.string()).optional(),resourceMetadataUrl:z.string().optional()});
 const status = z.object({ state:z.string(),error:z.string().optional(),identity:reference.optional(),companies:z.array(company).default([]),sessions:z.array(session).default([]),accounts:z.array(account).default([]),pendingSignIns:z.array(pending).default([]),authenticationHints:z.array(hint).default([]) });
-const operation = z.object({ operationRef:z.string(),companyRef:z.string(),method:z.string(),path:z.string(),enabled:z.boolean(),account:z.boolean() });
+const operation = z.object({ operationRef:z.string(),companyRef:z.string(),method:z.string(),path:z.string(),enabled:z.boolean(),account:z.boolean(),blocked:z.boolean().optional(),
+  reauthorization:z.object({sessionRef:z.string().optional(),anonymousSessionRef:z.string().optional(),scopes:z.array(z.string())}).optional() });
 export interface UserPapRemote { status():Promise<any>;operations():Promise<any>;manage(input:PapManagementRequest):Promise<any> }
 export interface PublicIdentityRemote { listIdentities():Promise<any>;publicationStatus(identity:z.infer<typeof reference>):Promise<any> }
 export interface SettingsView {
@@ -23,6 +24,7 @@ const messages:Record<string,string> = {
   not_published:'请先在身份设置中完成注册和发布。',unsupported_sign_in:'此 Company 当前不支持发起账户登录。',insufficient_scope:'请选择此 Company 提供的账户权限。',
   callback_not_ready:'浏览器登录尚未完成，请完成后再次领取。',callback_claimed:'该登录结果已领取，请刷新状态或重新发起。',callback_expired:'登录已过期，请重新发起。',
   reauthorization_required:'账户需要重新登录。',revocation_pending:'本地已停止账户使用，远端撤销仍待确认。',state_conflict:'连接状态已变化，请刷新后重试。',
+  operation_reauthorization_required:'商家的 PAP 版本已变更。请在 PAP 连接中按提示重新允许该操作。',
   disconnected:'连接已停止，请刷新状态。',request_uncertain:'请求结果不确定，请先确认远端状态。',rate_limited:'请求暂受限，请稍后重试。',
   request_not_sent:'暂时无法完成域名解析，请检查网络后重试。',
 };

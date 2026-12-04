@@ -135,10 +135,10 @@ test('Frontvia order history uses the negotiated PAP Session and only its allowe
     await assert.rejects(f.client.dispatchPap(f.sessionRef,{url:`${origin}/ucp/v1${path}`}),{code:'unsafe_destination'});
   assert.equal(transport.calls.length,count);
 });
-test('PAP rejects retired or unknown versions without following an alternate',async()=>{
-  for(const version of ['0.3','1.x','2.0']){
+test('PAP rejects malformed preferred versions and incompatible offers without following an alternate',async()=>{
+  for(const [version,alternate] of [['1.x','0.4'],['1.0.1','1.0'],['0.3','0.2'],['2.0','2.1']] as const){
     const transport=fixture();
-    transport.override=url=>jsonResponse(url,{protocol_version:version,supported_versions:{'1.0':`${origin}/poppy/1.0.json`},organization:{name:'Shop',domain:'shop.example'}});
+    transport.override=url=>jsonResponse(url,{protocol_version:version,supported_versions:{[alternate]:`${origin}/poppy/${alternate}.json`},organization:{name:'Shop',domain:'shop.example'}});
     await assert.rejects(new PapDiscovery(transport,()=>Date.now(),platformUrl).resolve('shop.example'),{code:'unsupported_profile'});
     assert.equal(transport.calls.length,1);
   }
@@ -180,17 +180,40 @@ test('UCP writes require UUID idempotency and always supply a UUID Request-Id',a
   const idempotencyKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f1';await f.client.dispatchPap(f.sessionRef,{url:`${origin}/ucp/v1/carts`,method:'POST',body:'{}',idempotencyKey});
   const headers=f.transport.calls.at(-1)!.options!.headers!;assert.equal(headers['idempotency-key'],idempotencyKey);assert.match(headers['request-id']!,/^[a-f0-9-]{36}$/);
 });
-test('version_unsupported is surfaced without retrying or changing the Session',async t=>{
-  const f=await setup(t), before=(await f.client.store.read()).sessions[f.sessionRef]!.sid;
-  const previous=f.transport.override!;let sent=0;
-  f.transport.override=(url,options)=>{
-    if(url!==`${origin}/api/cart`)return previous(url,options);
-    sent++;
-    return jsonResponse(url,{error:'version_unsupported'},400);
-  };
-  await assert.rejects(f.client.dispatchPap(f.sessionRef,{url:`${origin}/api/cart`}),{code:'version_unsupported'});
-  assert.equal(sent,1);
-  assert.equal((await f.client.store.read()).sessions[f.sessionRef]!.sid,before);
+test('version_unsupported refreshes without retrying or changing the Session',async t=>{
+  const discovery = `${origin}/.well-known/poppy.json`;
+  const target = `${origin}/api/cart`;
+  for (const outcome of ['unchanged', 'unsupported', 'changed issuer'] as const) await t.test(outcome, async t => {
+    const f = await setup(t);
+    const before = await f.client.store.read();
+    const previous = f.transport.override!;
+    const callCount = f.transport.calls.length;
+    if (outcome === 'changed issuer') f.transport.mode = 'account';
+    f.transport.override = (url, options) => {
+      if (url === target) return jsonResponse(url, { error: 'version_unsupported' }, 400);
+      if (url === discovery && outcome === 'unsupported') return jsonResponse(url, {
+        protocol_version: '2.0', organization: { name: 'Shop', domain: 'shop.example' },
+      });
+      return previous(url, options);
+    };
+    await assert.rejects(f.client.dispatchPap(f.sessionRef,{url:target}),
+      {code: outcome === 'changed issuer' ? 'namespace_changed' : 'version_unsupported'});
+    const calls = f.transport.calls.slice(callCount);
+    assert.equal(calls.filter(call => call.url === target).length, 1);
+    assert.equal(calls.filter(call => call.url === discovery).length, 1);
+    assert.equal(calls.find(call => call.url === discovery)?.options?.headers?.['poppy-session'], undefined);
+    const after = await f.client.store.read();
+    assert.deepEqual(after.sessions, before.sessions);
+    if (outcome === 'unsupported') assert.deepEqual(after.companies, before.companies);
+    if (outcome === 'changed issuer') {
+      assert.deepEqual(after.companies, { ...before.companies,
+        [f.companyRef]: { ...before.companies[f.companyRef], expiresAt: 0 } });
+      await assert.rejects(f.client.dispatchPap(f.sessionRef,{url:target}), {code:'namespace_changed'});
+      assert.equal(f.transport.calls.filter(call => call.url === target).length, 1);
+      const explicitlyDiscovered = await f.client.resolvePapCompany('shop.example');
+      assert.notEqual(explicitlyDiscovered.companyRef, f.companyRef);
+    }
+  });
 });
 test('UCP Session errors require the detected channel, error envelope and HTTP 400', async t => {
   const f = await setup(t);

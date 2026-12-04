@@ -1,8 +1,29 @@
-import type { AsMetadata, Company, HttpResponse, HttpTransport, JsonObject, Route } from './types.js';
+import type { AsMetadata, Company, HttpResponse, HttpTransport, JsonObject, PapVersion, Route } from './types.js';
 import { negotiateUcp } from './ucp.js';
 import { PapError, requirePap } from './errors.js';
 import { httpsUrl, id, object, parseJson, sha256, sha256Hex, strings } from './util.js';
 const optionalStrings = (value: unknown) => value === undefined ? undefined : strings(value);
+function supportsPapVersion(version: string): boolean {
+  return version === '0.4' || /^1\.[0-9]+$/.test(version);
+}
+function comparePapVersions(a: string, b: string): number {
+  const aMinor = a.slice(2).replace(/^0+(?=\d)/, '');
+  const bMinor = b.slice(2).replace(/^0+(?=\d)/, '');
+  return b[0]!.localeCompare(a[0]!) || bMinor.length - aMinor.length || bMinor.localeCompare(aMinor);
+}
+function selectIssuer(auth: JsonObject, servers: string[]): string | undefined {
+  const [first] = servers;
+  if (!first) {
+    requirePap(auth.issuer === undefined && auth.scopes === undefined && auth.scope_hints === undefined && auth.direct === undefined && auth.device === undefined && auth.custom_scopes === undefined, 'discovery_failed');
+    return undefined;
+  }
+  if (servers.length === 1) {
+    requirePap(auth.issuer === undefined || auth.issuer === first, 'discovery_failed');
+    return first;
+  }
+  requirePap(typeof auth.issuer === 'string' && servers.includes(auth.issuer), 'discovery_failed');
+  return auth.issuer;
+}
 export class PapDiscovery {
   constructor(private readonly transport: HttpTransport, private readonly clock = () => Date.now(), private readonly platformProfileUrl?: string) {}
   async resolve(domain: string): Promise<Company> {
@@ -30,18 +51,16 @@ export class PapDiscovery {
       break;
     }
     requirePap(response?.status === 200 && url.pathname === '/.well-known/poppy.json' && !url.search, 'discovery_failed');
-    const doc = parseJson(response);
-    requirePap(typeof doc.protocol_version === 'string' && /^1\.[0-9]+$/.test(doc.protocol_version), 'unsupported_profile');
-    // The Company may advertise a newer compatible minor; this client sends 1.0.
-    const protocolVersion = '1.0' as const;
-    const extensions: Record<string,string> = {};
-    if (doc.extensions !== undefined) {
-      const { ucp, operations } = object(doc.extensions);
-      if (this.platformProfileUrl && Array.isArray(ucp) && ucp.some(entry => object(entry).version === '1')) extensions.ucp = '1';
-      if (Array.isArray(operations) && operations.some(entry => object(entry).version === '3')) extensions.operations = '3';
-    }
-    const organization = object(doc.organization);
-    requirePap(typeof organization.domain === 'string' && organization.domain.toLowerCase() === url.host.toLowerCase() && typeof organization.name === 'string' && organization.name.length > 0, 'discovery_failed');
+    const primary = parseJson(response);
+    const preferredVersion = primary.protocol_version;
+    requirePap(typeof preferredVersion === 'string' && /^[0-9]+\.[0-9]+$/.test(preferredVersion), 'unsupported_profile');
+    const organizationOf = (document: JsonObject) => {
+      const {domain, name} = object(document.organization);
+      requirePap(typeof domain === 'string' && domain.toLowerCase() === url.host.toLowerCase() &&
+        typeof name === 'string' && name.length > 0, 'discovery_failed');
+      return {name};
+    };
+    const primaryOrganization = organizationOf(primary);
     // Host comparison includes explicit ports in deliberately configured isolated deployments.
     const origin = `https://${url.host.toLowerCase()}`;
     const record = (response: HttpResponse) => { sources.push({ url: response.url, digest: sha256(response.body) }); };
@@ -50,6 +69,30 @@ export class PapDiscovery {
       const target = httpsUrl(value); const result = await request(target.href);
       requirePap(result.status === 200, 'discovery_failed'); record(result); return parseJson(result);
     };
+    const alternatives = primary.supported_versions === undefined ? {} : object(primary.supported_versions);
+    const chosenVersion = [preferredVersion, ...Object.keys(alternatives)]
+      .filter(supportsPapVersion).sort(comparePapVersions)[0];
+    requirePap(chosenVersion, 'unsupported_profile');
+    let doc = primary;
+    let organization = primaryOrganization;
+    if (chosenVersion !== preferredVersion) {
+      const target = httpsUrl(alternatives[chosenVersion]);
+      requirePap(target.origin === origin, 'unsafe_destination');
+      const alternateResponse = await request(target.href);
+      requirePap(alternateResponse.status === 200 && alternateResponse.url === target.href, 'discovery_failed');
+      record(alternateResponse);
+      doc = parseJson(alternateResponse);
+      requirePap(doc.protocol_version === chosenVersion && doc.supported_versions === undefined, 'unsupported_profile');
+      organization = organizationOf(doc);
+    }
+    // The Company may advertise a newer 1.x minor. Send the compatible version this client implements.
+    const protocolVersion: PapVersion = chosenVersion === '0.4' ? '0.4' : '1.0';
+    const extensions: Record<string,string> = {};
+    if (doc.extensions !== undefined) {
+      const { ucp, operations } = object(doc.extensions);
+      if (this.platformProfileUrl && Array.isArray(ucp) && ucp.some(entry => object(entry).version === '1')) extensions.ucp = '1';
+      if (Array.isArray(operations) && operations.some(entry => object(entry).version === '3')) extensions.operations = '3';
+    }
     const auth = doc.auth === undefined ? {} : object(doc.auth);
     requirePap(auth.disabled === undefined || typeof auth.disabled === 'boolean', 'discovery_failed');
     const prmResponse = await request(`${origin}/.well-known/oauth-protected-resource`);
@@ -61,11 +104,10 @@ export class PapDiscovery {
       requirePap(new Set(servers).size === servers.length, 'discovery_failed');
       for (const server of servers) httpsUrl(server);
     }
-    let issuer: string | undefined;
-    if (servers.length === 0) requirePap(auth.issuer === undefined && auth.scopes === undefined && auth.scope_hints === undefined && auth.direct === undefined && auth.device === undefined && auth.custom_scopes === undefined, 'discovery_failed');
-    else {
-      if (servers.length === 1) { issuer = servers[0]!; requirePap(auth.issuer === undefined || auth.issuer === issuer, 'discovery_failed'); }
-      else { requirePap(typeof auth.issuer === 'string' && servers.includes(auth.issuer), 'discovery_failed'); issuer = auth.issuer; }
+    const issuer = selectIssuer(auth, servers);
+    if (doc !== primary) {
+      const primaryAuth = primary.auth === undefined ? {} : object(primary.auth);
+      requirePap(selectIssuer(primaryAuth, servers) === issuer, 'discovery_failed');
     }
     const advertisedScopes = new Set<string>();
     let metadata: AsMetadata | undefined;
