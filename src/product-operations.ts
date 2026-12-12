@@ -119,20 +119,36 @@ export function privateValues(state: PapState, includeOAuthState = true): string
 }
 export function sanitizePublicValue(value: unknown, secrets: readonly string[]): unknown { return redact(value,secrets); }
 /** Angle-bracket documentation placeholders are invalid bearer credential lexemes. */
-function credentialShape(text: string): boolean {
+function credentialShape(text: string, markdown: boolean): boolean {
   if (/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/.test(text)) return true;
-  for (const match of text.matchAll(/(?:^|\s)(?:Bearer|DPoP)\s+(\S+)/g)) {
-    if (!/^<[A-Za-z_][A-Za-z0-9_.-]{0,63}>$/.test(match[1]!)) return true;
+  for (const match of text.matchAll(/(?:^|\s)(Bearer|DPoP)\s+(\S+)/g)) {
+    const value = match[2]!;
+    if (/^<[A-Za-z_][A-Za-z0-9_.-]{0,63}>$/.test(value)) continue;
+    if (markdown && match[1] === 'Bearer') {
+      // Only explicit documentation placeholders may occur in header examples.
+      if (/^(?:\{[a-z_]+\}`?|BASE64URL_TICKET|ticket\|)$/.test(value)) continue;
+      const before = text.slice(Math.max(0, match.index - 32), match.index);
+      const phrase = text.slice(match.index + match[0].length - value.length);
+      if (!/authorization:\s*$/i.test(before) &&
+          /^(?:\p{Script=Han}|(?:Access Token|tokens?|Ticket|download request|reception or distribution)(?=$|[\s,;，。；]|\.(?:\s|$)))/u.test(phrase)) continue;
+    }
+    return true;
   }
   return false;
 }
 /** Only business JSON crosses the tool boundary. Protocol headers and credential-shaped fields do not. */
-function redact(value: unknown, secrets: readonly string[], depth = 0): unknown {
+function redact(value: unknown, secrets: readonly string[], depth = 0, markdown = false): unknown {
   requirePap(depth <= 32, 'unsupported_profile');
-  const sensitive = (text: string) => secrets.some(secret => text.includes(secret)) || credentialShape(text);
+  const sensitive = (text: string) => secrets.some(secret => text.includes(secret)) || credentialShape(text, markdown);
   if (typeof value === 'string' && sensitive(value)) return '[redacted]';
   if (Array.isArray(value)) return value.map(item => redact(item, secrets, depth + 1));
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [sensitive(key) ? '[redacted]' : key, privateFields.test(key) ? '[redacted]' : redact(item, secrets, depth + 1)]));
+  if (value && typeof value === 'object') {
+    const document = (value as Record<string, unknown>).contentType === 'text/markdown';
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      sensitive(key) ? '[redacted]' : key,
+      privateFields.test(key) ? '[redacted]' : redact(item, secrets, depth + 1, document && key === 'content' && typeof item === 'string'),
+    ]));
+  }
   return value;
 }
 export function publicResponse(response: HttpResponse, secrets: readonly string[] = [], maxBytes = 65536): object {

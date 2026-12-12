@@ -1,6 +1,6 @@
 # DSH PAP：DeepSeek Harness 的 PAP 1.0 和 0.4 客户端
 
-域名自动接入和单次操作确认需要同一 Host 中的 `@agent-network-protocol/dsh-anp-identity >=0.1.14`。该 peer 对纯库用途是可选依赖，但域名插件必须具备新版 Host 授权接口。本版仅提供“已发现只读自动访问、写操作由用户批准一次”的模式，不包含全量写权限或聊天切换全局写模式的设置。
+域名自动接入和单次操作确认需要同一 Host 中的 `@agent-network-protocol/dsh-anp-identity >=0.1.18`。该 peer 对纯库用途是可选依赖，但域名插件必须具备新版 Host 授权接口。本版仅提供“已发现只读自动访问、写操作由用户批准一次”的模式，不包含全量写权限或聊天切换全局写模式的设置。
 
 [English](README.md) | 简体中文
 
