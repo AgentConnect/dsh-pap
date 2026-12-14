@@ -8,7 +8,7 @@ import {PapDiscovery} from '../src/discovery.js';
 import {SafeHttpsTransport} from '../src/network.js';
 import {PapClient} from '../src/client.js';
 import {isUcpRead,negotiateUcp,UCP_VERSION} from '../src/ucp.js';
-import {operationRef,prepareOperation} from '../src/product-operations.js';
+import {operationRef,prepareOperation,publicOperations} from '../src/product-operations.js';
 import {binding,FixtureHost,FixtureTransport,jsonResponse,secrets} from './fixture.js';
 import {jwtParts} from '../src/util.js';
 const origin='https://shop.example';
@@ -512,4 +512,48 @@ test('Ask pins the approved public session even when both sessions stay connecte
   assert.equal(value(await sdk.request({...request,expectedAskBinding:next.askBinding,idempotencyKey:'83b11c34-97a0-4995-bbdc-15199534ddb3'})).status, 200);
   assert.equal(count(), before + 1);
   assert.equal(transport.calls.filter(c=>c.url===path).at(-1)?.options?.body,JSON.stringify(request.body));
+});
+
+test('Ask cannot be enabled on a public session opened before UCP negotiation', async t => {
+  const {transport, path, idempotencyKey} = await askFixture(t);
+  const previous = transport.override!;
+  let upgraded = false;
+  transport.override = (url,options) => !upgraded && url.endsWith('/poppy.json')
+    ? jsonResponse(url,{protocol_version:'1.0',organization:{name:'Shop',domain:'shop.example'},
+      extensions:{},apis:[{type:'openapi',url:origin+'/openapi.json'}]})
+    : previous(url,options);
+  const f = await productFixture(t, {autoConnect:true, businessConsumers:['example/shop'], transport, ucpPlatformProfileUrl:platformUrl});
+  const context = [...f.loader.entries()].find(entry => entry.options.name === 'example/shop')!.fiber!.ctx;
+  const sdk = f.service.acquireBusiness(context);
+  const value = (r: {ok:boolean; value?:unknown}) => { assert(r.ok); return r.value as any; };
+  value(await sdk.connect('shop.example'));
+  const old = value(await sdk.status()).sessions[0].sessionRef;
+  upgraded = true;
+  value(await sdk.connect('shop.example'));
+  const current = value(await sdk.status()).sessions.find((s:{sessionRef:string})=>s.sessionRef!==old);
+  const read = async () => value(await sdk.operations()).find((op:{operationId:string})=>op.operationId==='ask_business');
+  const {operationRef} = await read();
+  value(await f.manager.manage({action:'operation/disable',operationRef}));
+  const stale = await f.manager.manage({action:'operation/enable',operationRef,sessionRef:old});
+  assert(!stale.ok && stale.error.code==='operation_reauthorization_required');
+  assert.equal((await read()).blocked,true);
+  assert.equal(transport.calls.filter(c=>c.url===path).length,0);
+  value(await f.manager.manage({action:'operation/enable',operationRef,sessionRef:current.sessionRef}));
+  const {askBinding} = await read();
+  assert.match(askBinding,/^[a-f0-9]{64}$/);
+  assert.equal(value(await sdk.request({operationRef,expectedAskBinding:askBinding,idempotencyKey,body:{query:'Does it fit?'}})).status,200);
+});
+
+test('a persisted pre-UCP approval exposes neither a usable binding nor a dispatch',async t=>{
+  const {f,company,route,idempotencyKey} = await askFixture(t);
+  const state = await f.client.store.read();
+  const reference = operationRef(company,route);
+  state.sessions[f.sessionRef]!.extensions = {};
+  state.product = {operations:{[reference]:{companyRef:company.ref,method:route.method,template:route.template,
+    resource:route.resource,sessionRef:f.sessionRef,scopes:[],generation:state.generation}}};
+  const entry = publicOperations(state,false,false,true).find((op:any)=>op.operationRef===reference) as any;
+  assert.equal(entry.askBinding,undefined);
+  assert.equal(entry.unavailableReason,'operation_reauthorization_required');
+  assert.throws(()=>prepareOperation(state,{operationRef:reference,idempotencyKey,body:{query:'Question'}}),
+    {code:'operation_reauthorization_required'});
 });

@@ -5,7 +5,7 @@ import { FRONTVIA_CONFIRMATION_HEADER } from './frontvia-checkout.js';
 import { strictJson } from './strict-json.js';
 import { orderPdfMaxBytes } from './network.js';
 import { isOperationsRoute } from './operations-approval.js';
-import type { Company, HttpResponse, Operation, PapState, ProductOperationApproval, Route } from './types.js';
+import type { Company, HttpResponse, Operation, PapState, ProductOperationApproval, Route, Session } from './types.js';
 import type { PapOperationRequest } from './product-api.js';
 
 export function operationRef(company: Company, route: Route): string {
@@ -28,9 +28,17 @@ export function operationSession(state: PapState, company: Company, approval?: P
     matchesNegotiatedSession(session, company));
 }
 
+function supportsAsk(session: Session, company: Company): boolean {
+  return !session.accountSlot && session.extensions?.ucp === '1' && matchesNegotiatedSession(session, company);
+}
+
+export function matchesOperationSession(session: Session, company: Company, route: Route): boolean {
+  return isUcpAsk(route) ? supportsAsk(session, company) : session.protocolVersion === company.protocolVersion;
+}
+
 function askBinding(state: PapState, company: Company, reference: string, approval?: ProductOperationApproval) {
   const session = operationSession(state, company, approval);
-  if (!session?.connected || session.accountSlot || session.protocolVersion !== company.protocolVersion) return;
+  if (!session?.connected || !supportsAsk(session, company)) return;
   return sha256Hex(JSON.stringify([reference, session.ref, session.generation]));
 }
 
@@ -41,7 +49,7 @@ export function publicOperations(state: PapState, enabledOnly = false, managemen
     if (!supported(company, route)) continue;
     const reference = operationRef(company, route); const approval = state.product?.operations[reference];
     const session = approval && state.sessions[approval.sessionRef];
-    const staleVersion = Boolean(session && session.protocolVersion !== company.protocolVersion);
+    const staleVersion = Boolean(session && !matchesOperationSession(session, company, route));
     if (enabledOnly && (!approval || staleVersion)) continue;
     const subject = session && state.subjects[session.subjectRef];
     let reauthorization: { scopes: string[]; sessionRef?: string; anonymousSessionRef?: string } | undefined;
@@ -78,7 +86,7 @@ export function assertApproval(state: PapState, reference: string, expected: Pro
   requirePap(company.ref === current.companyRef && route.method === current.method && route.template === current.template && route.resource === current.resource, 'permission_denied');
   const session = state.sessions[current.sessionRef]; const subject = session && state.subjects[session.subjectRef];
   requirePap(session && subject?.companyRef === company.ref, 'disconnected');
-  requirePap(session.protocolVersion === company.protocolVersion, 'operation_reauthorization_required');
+  requirePap(matchesOperationSession(session, company, route), 'operation_reauthorization_required');
   requirePap(session.connected, 'disconnected');
 }
 export function prepareOperation(state: PapState, input: PapOperationRequest): { operation: Operation; approval: ProductOperationApproval } {

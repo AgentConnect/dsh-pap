@@ -12,7 +12,7 @@ import { KeyringSecretStore } from './keyring.js';
 import { FileSecretStore, syncDirectory } from './file-secrets.js';
 import { DeviceCallbackHandoff } from './callback-handoff.js';
 import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, identityReferenceSchema, managementRequestSchema, operationRequestSchema, type PapHostConsumer, type PapManagementRequest, type ProductResult, type PapRequestTrace } from './product-api.js';
-import { assertApproval, operationSession, operationRef, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
+import { assertApproval, matchesOperationSession, operationSession, operationRef, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
 import { httpsUrl, id, matchesNegotiatedSession, sha256 } from './util.js';
 import { isUcpRead } from './ucp.js';
 import { strictJson } from './strict-json.js';
@@ -689,7 +689,7 @@ export class PapService extends Service {
     if (input.action === 'operation/enable') return engine.store.transaction(state => {
       check(); const { company, route } = findOperation(state, input.operationRef); const session = state.sessions[input.sessionRef];
       requirePap(session?.connected && state.subjects[session.subjectRef]?.companyRef === company.ref, 'permission_denied');
-      requirePap(session.protocolVersion === company.protocolVersion, 'operation_reauthorization_required');
+      requirePap(matchesOperationSession(session, company, route), 'operation_reauthorization_required');
       const scopes = [...new Set(input.scopes ?? [])].sort();
       requirePap(scopes.every(scope => company.scopes.includes(scope)) && (session.accountSlot || scopes.length === 0), 'insufficient_scope');
       const prior = state.product?.operations[input.operationRef];
