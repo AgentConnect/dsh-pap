@@ -38,7 +38,16 @@ export class PapDiscovery {
     const started = Date.now(); let requests = 0; let bytes = 0;
     const request = async (target: string): Promise<HttpResponse> => {
       requirePap(++requests <= 64 && Date.now() - started < 30000, 'discovery_failed');
-      const response = await this.transport.request(target, { signal: AbortSignal.timeout(Math.max(1, Math.min(10000, 30000 - (Date.now() - started)))) });
+      const signal = AbortSignal.timeout(Math.max(1, Math.min(10000, 30000 - (Date.now() - started))));
+      let response: HttpResponse;
+      try {
+        response = await this.transport.request(target, { signal });
+      } catch (error) {
+        // DNS and other transport failures can surface as native errors. The caller
+        // decides whether this discovery document is required or optional.
+        if (error instanceof PapError) throw error;
+        throw new PapError('discovery_failed');
+      }
       bytes += response.body.length; requirePap(bytes <= 4 * 1024 * 1024, 'discovery_failed'); return response;
     };
     let response: HttpResponse | undefined;

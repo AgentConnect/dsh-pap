@@ -178,14 +178,20 @@ test('An invalid optional Common resource binding leaves verified Shopping route
   for (const declaration of [platform,business]) Object.assign(declaration.ucp.capabilities,{[ask]:[{version:UCP_VERSION}]});
   const transport=fixture(),previous=transport.override!;
   const metadataUrl=`${origin}/.well-known/oauth-protected-resource/common/v1`;
-  let resourceStatus=503;
+  let resourceStatus: number | 'dns'=503;
+  const failingDns=new SafeHttpsTransport({lookup:async()=>{
+    throw Object.assign(new Error('Temporary DNS failure'),{code:'EAI_AGAIN'});
+  }});
   transport.override=(url,options)=>{
     if(url===platformUrl)return jsonResponse(url,platform);
     if(url===`${origin}/.well-known/ucp`)return jsonResponse(url,business);
-    if(url===metadataUrl)return jsonResponse(url,{resource:`${origin}/other`,scopes_supported:['unverified:scope']},resourceStatus);
+    if(url===metadataUrl) {
+      if(resourceStatus==='dns')return failingDns.request(url,options);
+      return jsonResponse(url,{resource:`${origin}/other`,scopes_supported:['unverified:scope']},resourceStatus);
+    }
     return previous(url,options);
   };
-  for (const status of [503,200]) {
+  for (const status of [503,200,'dns'] as const) {
     resourceStatus=status;
     const resolved=await new PapDiscovery(transport,()=>Date.now(),platformUrl).resolve('shop.example');
     assert(resolved.routes.some(value=>value.operationId==='search_catalog'));
