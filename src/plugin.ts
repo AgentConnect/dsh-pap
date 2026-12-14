@@ -302,7 +302,7 @@ export class PapService extends Service {
         const companyRef = subject?.companyRef;
         const company = companyRef && state.companies[companyRef];
         return { sessionRef: value.ref, ...(companyRef ? { companyRef } : {}), ...(businessMetadata?{generation:value.generation}:{}),
-          ...(company && value.protocolVersion !== company.protocolVersion ? { staleVersion:true } : {}),
+          ...(company && !matchesNegotiatedSession(value, company) ? { staleVersion:true } : {}),
           ...(includeManagementHints && subject?.mode === 'anonymous' ? { anonymous:true } : {}),
           connected: value.connected, account: Boolean(value.accountSlot), ...(value.accountSlot ? { accountSlot: value.accountSlot } : {}) };
       }),
@@ -694,7 +694,7 @@ export class PapService extends Service {
       requirePap(scopes.every(scope => company.scopes.includes(scope)) && (session.accountSlot || scopes.length === 0), 'insufficient_scope');
       const prior = state.product?.operations[input.operationRef];
       const priorSession = prior && state.sessions[prior.sessionRef];
-      if (prior && priorSession && priorSession.protocolVersion !== company.protocolVersion) {
+      if (prior && priorSession && !matchesOperationSession(priorSession, company, route)) {
         requirePap(session.subjectRef === priorSession.subjectRef && session.accountSlot === priorSession.accountSlot &&
           scopes.length === prior.scopes.length && scopes.every(scope => prior.scopes.includes(scope)), 'permission_denied');
         requirePap(matchesNegotiatedSession(session, company), 'operation_reauthorization_required');

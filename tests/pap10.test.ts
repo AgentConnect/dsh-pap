@@ -557,3 +557,53 @@ test('a persisted pre-UCP approval exposes neither a usable binding nor a dispat
   assert.throws(()=>prepareOperation(state,{operationRef:reference,idempotencyKey,body:{query:'Question'}}),
     {code:'operation_reauthorization_required'});
 });
+
+for (const mode of ['regular','anonymous'] as const) test(
+  'Ask recovery when extensions change without a protocol version change: '+mode, async t => {
+    const {transport, path, idempotencyKey} = await askFixture(t);
+    const f = await productFixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport,ucpPlatformProfileUrl:platformUrl});
+    const context = [...f.loader.entries()].find(entry => entry.options.name === 'example/shop')!.fiber!.ctx;
+    const sdk = f.service.acquireBusiness(context);
+    const value = (r:{ok:boolean;value?:unknown}) => { assert(r.ok); return r.value as any; };
+    const {company} = value(await sdk.connect('shop.example'));
+    const read = async () => value(await sdk.operations()).find((op:any)=>op.operationId==='ask_business');
+    const {operationRef} = await read();
+    const old = mode==='regular' ? value(await f.manager.status()).sessions[0]
+      : value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef,mode}));
+    const enable = (sessionRef:string)=>f.manager.manage({action:'operation/enable',operationRef,sessionRef});
+    value(await enable(old.sessionRef));
+    const original = await read();
+    const previous = transport.override!;
+    transport.override = (url,options) => url.endsWith('/poppy.json')
+      ? jsonResponse(url,{protocol_version:'1.0',organization:{name:'Shop',domain:'shop.example'},
+          extensions:{ucp:[{version:'1'}],operations:[{version:'3'}]},apis:[{type:'openapi',url:origin+'/openapi.json'}]})
+      : previous(url,options);
+    const engine = (f.service as unknown as {client:PapClient}).client;
+    await engine.resolvePapCompany('shop.example');
+    assert.equal((await read()).unavailableReason,'operation_reauthorization_required');
+    assert.equal((await read()).askBinding,undefined);
+    const status = value(await f.manager.status()).sessions.find((s:any)=>s.sessionRef===old.sessionRef);
+    const hint = async () => value(await f.manager.operations()).find((op:any)=>op.operationRef===operationRef).reauthorization;
+    if (mode==='regular') {
+      assert.equal(status.staleVersion,true);
+      const next = value(await f.manager.manage({action:'session/reconnect',sessionRef:old.sessionRef}));
+      assert.notEqual(next.sessionRef,old.sessionRef);
+      assert.equal((await hint()).sessionRef,next.sessionRef);
+      value(await enable(next.sessionRef));
+    } else {
+      const oldRef = (await hint()).anonymousSessionRef;
+      assert.equal(oldRef,old.sessionRef);
+      const result = await f.manager.manage({action:'operation/restart-anonymous',operationRef,previousSessionRef:oldRef});
+      assert(result.ok,result.ok ? '' : result.error.code);
+      assert.equal(status.staleVersion,true);
+    }
+    const next = await read();
+    assert.notEqual(next.askBinding,original.askBinding);
+    assert.match(next.askBinding,/^[a-f0-9]{64}$/);
+    const request = {operationRef,idempotencyKey,body:{query:'Does it fit?'}};
+    const denied = await sdk.request({...request,expectedAskBinding:original.askBinding});
+    assert(!denied.ok && denied.error.businessRequest==='not_sent');
+    assert.equal(transport.calls.filter(c=>c.url===path).length,0);
+    assert.equal(value(await sdk.request({...request,expectedAskBinding:next.askBinding})).status,200);
+    assert.equal(transport.calls.filter(c=>c.url===path).length,1);
+  });

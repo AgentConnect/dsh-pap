@@ -11,7 +11,7 @@ import { PapError, requirePap, type PapAuthHint } from './errors.js';
 import type { PapHostOptions, PapSigningLease } from './host.js';
 import { PapStore } from './store.js';
 import { DelegationAttemptFailure, newDelegation, thumbprint, verifyCompact } from './delegation.js';
-import { findOperation, isOrderPdfRoute, operationRef } from './product-operations.js';
+import { findOperation, isOrderPdfRoute, matchesOperationSession, operationRef } from './product-operations.js';
 import { POPPY_APPROVAL, approvalHeader, isOperationsRoute, type OperationChallenge } from './operations-approval.js';
 import { SafeHttpsTransport } from './network.js';
 import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, Operation, PapState, Session, Subject } from './types.js';
@@ -128,7 +128,7 @@ export class PapClient {
       requirePap(previous, 'disconnected');
       const subject = this.subject(state, previous.subjectRef);
       const company = this.company(state, subject.companyRef);
-      requirePap(subject.mode === 'regular' && previous.protocolVersion !== company.protocolVersion, 'permission_denied');
+      requirePap(subject.mode === 'regular' && !matchesNegotiatedSession(previous, company), 'permission_denied');
       const existing = Object.values(state.sessions).find(session => session.connected && session.subjectRef === subject.ref &&
         session.accountSlot === previous.accountSlot && matchesNegotiatedSession(session, company));
       return { sessionRef: (existing ?? this.newSession(state, subject, previous.accountSlot)).ref };
@@ -147,7 +147,7 @@ export class PapClient {
       const subject = this.subject(state, previous.subjectRef);
       const { company, route } = findOperation(state, reference);
       requirePap(subject.mode === 'anonymous' && subject.companyRef === company.ref && !approval.scopes.length &&
-        previous.protocolVersion !== company.protocolVersion, 'permission_denied');
+        !matchesOperationSession(previous, company, route), 'permission_denied');
       const replacement = this.newSession(state, this.newSubject(state, company, 'anonymous', Boolean(subject.agentId)));
       product.operations[reference] = { companyRef: company.ref, method: route.method, template: route.template,
         resource: route.resource, sessionRef: replacement.ref, scopes: [], generation: state.generation + 1 };
