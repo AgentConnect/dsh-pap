@@ -56,6 +56,80 @@ test('P02 canonical HTTPS redirect works, while final wrong path, query and HTTP
   assert.equal(downgrade.calls.length, 1, 'no cleartext request is sent');
 });
 
+test('PAP version negotiation selects the newest compatible same-host document', async () => {
+  const primary = discoveryUrl('shop.example');
+  const manifest = document('shop.example');
+  const alternate = 'https://shop.example/poppy/1.10.json';
+  const transport = new FixtureTransport();
+  transport.override = url => url === primary ? jsonResponse(url, { ...manifest, protocol_version: '0.4',
+    supported_versions: { '1.2': 'https://shop.example/poppy/1.2.json', '1.10': alternate } }) :
+    url === alternate ? jsonResponse(url, { ...manifest, protocol_version: '1.10' }) : undefined;
+  const resolved = await new PapDiscovery(transport).resolve('shop.example');
+  assert.equal(resolved.protocolVersion, '1.0');
+  assert.deepEqual(resolved.sources.slice(0, 2).map(source => source.url), [primary, alternate]);
+  assert(!transport.calls.some(call => call.url.endsWith('/1.2.json')));
+
+  for (const [target, alternateResponse, status, errorCode, responseUrl] of [
+    ['https://elsewhere.example/poppy/1.10.json', {}, 200, 'unsafe_destination'],
+    [alternate, { ...manifest, protocol_version: '1.2' }, 200, 'unsupported_profile'],
+    [alternate, { ...manifest, protocol_version: '1.10', organization: { name: 'Wrong company', domain: 'elsewhere.example' } }, 200, 'discovery_failed'],
+    [alternate, {}, 302, 'discovery_failed'],
+    [alternate, { ...manifest, protocol_version: '1.10' }, 200, 'discovery_failed', 'https://elsewhere.example/redirected.json'],
+  ] as const) {
+    const invalid = new FixtureTransport();
+    invalid.override = url => url === primary ? jsonResponse(url, { ...manifest, protocol_version: '2.0',
+      supported_versions: { '1.10': target } }) : url === alternate ? jsonResponse(responseUrl ?? url, alternateResponse, status, { location: primary }) : undefined;
+    await assert.rejects(new PapDiscovery(invalid).resolve('shop.example'), failure(errorCode));
+    assert(!invalid.calls.some(call => call.url.includes('elsewhere.example')));
+    assert.equal(invalid.calls.filter(call => call.url === primary).length, 1);
+  }
+});
+
+test('PAP can sign with a compatible alternate when the preferred major is unsupported', async t => {
+  for (const [announced, implemented] of [['0.4', '0.4'], ['1.10', '1.0']] as const) await t.test(announced, async t => {
+    const { client, host, transport } = await clientFixture(t);
+    const primary = discoveryUrl('shop.example');
+    const alternate = `https://shop.example/poppy/${announced}.json`;
+    const manifest = document('shop.example', transport.issuer);
+    const unsupported = 'https://shop.example/poppy/3.0.json';
+    const primaryApi = 'https://shop.example/preferred-only.json';
+    transport.override = url => url === primary ? jsonResponse(url, {
+      ...manifest, protocol_version: '2.0', supported_versions: { '3.0': unsupported, [announced]: alternate },
+      apis: [{ type: 'openapi', url: primaryApi }],
+    }) : url === alternate ? jsonResponse(url, { ...manifest, protocol_version: announced }) : undefined;
+
+    const company = await client.resolvePapCompany('shop.example');
+    assert.deepEqual(transport.calls.slice(0, 2).map(call => call.url), [primary, alternate]);
+    assert(!transport.calls.some(call => call.url === unsupported || call.url === primaryApi));
+    const subject = await client.getOrCreatePapUser(company.companyRef);
+    const session = await client.openPapSession(subject.subjectRef);
+    await client.dispatchPap(session.sessionRef, { url: 'https://shop.example/api/cart' });
+    assert.equal(host.sessionCount, 1);
+    assert.equal(transport.calls.at(-1)!.options?.headers?.['poppy-version'], implemented);
+  });
+});
+
+test('rediscovering a different PAP version refuses the stale Session before signing', async t => {
+  const { client, host, transport } = await clientFixture(t);
+  const company = await client.resolvePapCompany('shop.example');
+  const subject = await client.getOrCreatePapUser(company.companyRef);
+  const stale = await client.openPapSession(subject.subjectRef);
+  transport.override = url => url === discoveryUrl('shop.example') ? jsonResponse(url, {
+    ...document('shop.example', transport.issuer), protocol_version: '0.4',
+  }) : undefined;
+  await client.resolvePapCompany('shop.example');
+  const callCount = transport.calls.length;
+  const target = { url: 'https://shop.example/api/cart' };
+  await assert.rejects(client.dispatchPap(stale.sessionRef, target), failure('version_unsupported'));
+  assert.equal(host.sessionCount, 0);
+  assert.equal(transport.calls.length, callCount);
+  const next = await client.openPapSession(subject.subjectRef);
+  const stored = await client.store.read();
+  assert.notEqual(stored.sessions[stale.sessionRef]!.sid, stored.sessions[next.sessionRef]!.sid);
+  await client.dispatchPap(next.sessionRef, target);
+  assert.equal(transport.calls.at(-1)!.options?.headers?.['poppy-version'], '0.4');
+});
+
 test('P04 timeout, HTTP500, malformed metadata and AS issuer failure preserve the known account namespace', async t => {
   const f = await clientFixture(t);
   const known = await f.client.resolvePapCompany('shop.example');
@@ -90,6 +164,19 @@ function issuerTransport(servers: string[], selected?: string, returnedIssuer?: 
   };
   return transport;
 }
+
+test('PAP refuses an alternate when it selects a different issuer from the preferred document', async () => {
+  const preferredIssuer = 'https://first-auth.example', alternateIssuer = 'https://second-auth.example';
+  const primary = discoveryUrl('shop.example'), alternate = 'https://shop.example/poppy/0.4.json';
+  const transport = issuerTransport([preferredIssuer, alternateIssuer], alternateIssuer);
+  const fallback = transport.override!;
+  transport.override = (url, options) => url === primary ? jsonResponse(url, {
+    ...document('shop.example', preferredIssuer), protocol_version: '2.0', supported_versions: { '0.4': alternate },
+  }) : url === alternate ? jsonResponse(url, { ...document('shop.example', alternateIssuer), protocol_version: '0.4' }) : fallback(url, options);
+
+  await assert.rejects(new PapDiscovery(transport).resolve('shop.example'), failure('discovery_failed'));
+  assert.deepEqual(transport.calls.map(call => call.url), [primary, alternate, 'https://shop.example/.well-known/oauth-protected-resource']);
+});
 
 test('P05 a single issuer needs no auth selector, and multiple issuers fetch only the explicitly selected AS', async () => {
   const one = 'https://single-auth.example';

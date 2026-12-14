@@ -1,6 +1,6 @@
-# DSH PAP：DeepSeek Harness 的 PAP 0.3 客户端
+# DSH PAP：DeepSeek Harness 的 PAP 1.0 和 0.4 客户端
 
-域名自动接入和单次操作确认需要同一 Host 中的 `@agent-network-protocol/dsh-anp-identity >=0.1.14`。该 peer 对纯库用途是可选依赖，但域名插件必须具备新版 Host 授权接口。本版仅提供“已发现只读自动访问、写操作由用户批准一次”的模式，不包含全量写权限或聊天切换全局写模式的设置。
+域名自动接入和单次操作确认需要同一 Host 中的 `@agent-network-protocol/dsh-anp-identity >=0.1.18`。该 peer 对纯库用途是可选依赖，但域名插件必须具备新版 Host 授权接口。本版仅提供“已发现只读自动访问、写操作由用户批准一次”的模式，不包含全量写权限或聊天切换全局写模式的设置。
 
 [English](README.md) | 简体中文
 
@@ -11,13 +11,18 @@
 操作。已安装的业务消费者可仅在协商后的 Complete 操作携带
 base64url `checkoutConfirmation`，PAP 将该确认帧纳入本次授权的请求。
 
+客户端接受 PAP 1.x 和 0.4 发现档案，选择商家在同一主机公布的最新兼容协议，并将版本固定在 Session 中。
+商家仅发布 PAP 0.4 时，客户端逐请求签发 `Poppy-Session` 并发送 `Poppy-Version: 0.4`。
+商家切换协议版本后，请在「PAP 连接」重新连接并重新允许普通会话的操作，确认时保留原买家身份、账户和权限范围。匿名操作需要确认新建匿名身份并重新允许该操作。请求继续受统一策略约束。
+商家允许未登录的 PAP 买家结算时，请求携带签名的 `Poppy-Session`，无需 OAuth 令牌。账号访问仍需商家授权。
+
 ## 与 ANP、MCP 的关系
 
 | 协议 | 采用的身份认证方式 | 组件 |
 | --- | --- | --- |
 | ANP | `did:wba` 身份 + 逐请求 HTTP 签名 | [dsh-anp](https://github.com/agent-network-protocol/dsh-anp) |
 | MCP | CIMD/JWKS + `private_key_jwt` + `client_credentials` | [DSH MCP Host](https://github.com/AgentConnect/dsh-harness-identity) |
-| **PAP 0.3** | 本地身份签发 Delegation，使用 `Poppy-Session`；账户授权单独处理 | **本仓库** |
+| **PAP 1.0 / 0.4** | 本地身份签发 Delegation，使用 `Poppy-Session`；账户授权单独处理 | **本仓库** |
 
 共享的是本地身份和签名底座，**不是**同一个可在三种协议间复用的 Token。Agent／Delegation／DPoP 私钥由本地 [ANP Identity](https://github.com/agent-network-protocol/anp-identity) 管理，不托管在本插件或远端服务。
 
@@ -160,6 +165,8 @@ PAP 状态继续加密保存，Agent/Delegation/DPoP 私钥仍由 ANP Identity �
 
 生产网络默认 `SafeHttpsTransport`。受信 Host 的 `papHost.transport` 仅用于显式部署连接策略和组件验证，Remote/Tools 不能覆盖。`privateOrigins`、`portOverrides` 和自定义 DNS 仅适用于明确配置的隔离部署/组件；TLS 始终验证，连接映射只改变 TCP 端口，Host 与 Session htu 保持逻辑 URL。
 
+系统 DNS 对公网域名仅返回 `198.18.0.0/15` IPv4 地址时，传输层通过固定地址访问 Google DNS over HTTPS，仅查询域名。连接前检查 A 和 AAAA 两组记录，任一组包含非公网地址都会拒绝。每次连接都绑定到经验证的公网地址，并使用原域名校验证书。解析超时或解析服务暂时不可用时，原请求尚未发送，账户令牌刷新可在网络恢复后重试。
+
 账户 callback 固定为当前实际发布 CIMD 中的 HTTPS URI。F 不取得管理 DeviceAccess，C 保留 exact-device credential/checkpoint/proof；只提交 state/claim 的独立 SHA-256 摘要与一次领取 secret。verifier、PAP User/Agent ID、sid、第三方 Token 均不交给 callback 服务，完整领取引用只在加密 Store。C 逐次检查当前调用者、政策、publication、provider、manager 以及目标 issuer/resource。
 
 底层 Host engine 保留显式独立 loopback lane（127.0.0.1 或 [::1] literal、合法显式 port、固定 path、无 query/fragment/userinfo/dot segment），它与默认 HTTPS handoff 分开，不能作为后者失败后的回退。本产品管理 adapter 首先只提供默认 HTTPS handoff，其他 lane 不广告为可用 UI。
@@ -297,6 +304,8 @@ Identity 0.1.15 提供 `protocol_permissions`、`identity_settings`，让 Agent 
 Host 可以在 PAP 插件配置中显式设置 `businessConsumers: ['dsh-frontvia-customer']`。
 获准的真实已安装插件使用 `ctx.pap.acquireBusiness(ctx)`，取得 `connect(domain)`、
 `status()`、`operations()` 和 `request({operationRef, path?, query?, body?})`。
+业务调用还支持 `request(input, signal, onProgress)`。写操作在宿主已有待确认请求、请求实际发出、收到响应时分别报告 `approval`、`request`、`response`。阶段只用于显示，最终结果和原操作回执决定业务状态。业务状态中的 `discoveryGeneration`、`discoveryExpiresAt` 与会话代次供已连接店铺判断发现缓存是否有效。
+
 这些调用复用工具路径的发现、默认身份、撤权检查、统一权限和一次操作批准；
 不能读取 Token、签名句柄，不能提交任意 URL。未批准或已卸载的插件无法继续调用。
 
@@ -307,3 +316,7 @@ Host 可以在 PAP 插件配置中显式设置 `businessConsumers: ['dsh-frontvi
 ### 域名模式重启后的业务状态恢复
 
 经 Host 显式授权的业务消费者读取状态时，与管理页面一样恢复当前默认公共身份的本地 PAP 状态。恢复只读本地持久化数据，不发现或重新连接 Company，不复活用户已断开的 Session；并发状态读取与域名连接串行化，身份变化和撤销仍阻止旧引用访问。
+
+### 本地联调 UCP Ask
+
+商家和客户端均声明 Common REST 与 Ask 能力后，插件可使用公开只读操作 `ask_business`。客户端对协商得到的地址签名，并保留原幂等键。内置 HTTPS 传输在发出请求后释放本地存储锁，收到商家回复后重新检查会话、委托、租约和企业版本。无法报告派发时点的自定义传输仍沿用原有串行逻辑。联调需要配套的 Customer 工作树和支持 Ask 的测试平台 Profile。

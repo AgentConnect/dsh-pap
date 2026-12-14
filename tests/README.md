@@ -30,7 +30,7 @@ login, DPoP, refresh, revoke or account-recovery acceptance.
 `DSH_CLI` selects the built DSH CLI bin (default: the sibling independent Harness).
 `AWIKI_IDENTITY_PACKAGE` selects an absolute identity-plugin candidate tarball or
 an exact published identity-plugin version. When omitted, this repository uses
-the exact published identity plugin `0.1.16`. Its actual installed version is
+the exact published identity plugin `0.1.18`. Its actual installed version is
 included in runtime evidence. The local identity source is a separate candidate
 and is never substituted silently.
 The subject candidate is built and packed into a protected temporary directory.
@@ -84,6 +84,7 @@ PAP Connections settings section; shared protocol permissions remain in Identity
 | PAP-S08 | Proof-purpose isolation without fallback | `system/proof-isolation.test.mjs` |
 | PAP-S09 | Persistent disconnect and actual restart | `system/disconnect.test.mjs`; public user-management API, not GUI evidence |
 | PAP-S11 | Injected Session/rate errors, no write replay | `system/errors.test.mjs` |
+| PAP-S13 | Same published E1 identity in a single Host, ANP 0.1.5 and the PAP candidate. Read-only catalog and Markdown checks against the deployed SHA-256 | `system/shared-identity.test.mjs` |
 | PAP-S12 | Lost receipt and exact cleanup | `system/lost-receipt.test.mjs` |
 | PAP-E01, PAP-E02 | Actual model discovery/document reading | `e2e/read.spec.mjs` |
 | PAP-E03 | Actual model write with UI approval | `e2e/post.spec.mjs` |

@@ -1,9 +1,10 @@
 import { PapError, requirePap } from './errors.js';
-import { httpsUrl, htu, sha256, sha256Hex } from './util.js';
+import { httpsUrl, htu, matchesNegotiatedSession, sha256, sha256Hex } from './util.js';
 import { isUcpRead, supportsFrontviaConfirmation } from './ucp.js';
 import { FRONTVIA_CONFIRMATION_HEADER } from './frontvia-checkout.js';
 import { strictJson } from './strict-json.js';
 import { orderPdfMaxBytes } from './network.js';
+import { isOperationsRoute } from './operations-approval.js';
 import type { Company, HttpResponse, Operation, PapState, ProductOperationApproval, Route } from './types.js';
 import type { PapOperationRequest } from './product-api.js';
 
@@ -20,13 +21,26 @@ export function findOperation(state: PapState, reference: string): { company: Co
   }
   throw new PapError('unsafe_destination');
 }
-export function publicOperations(state: PapState, enabledOnly = false): object[] {
+export function publicOperations(state: PapState, enabledOnly = false, management = false): object[] {
   const entries: object[] = [];
   let schemaBytes=0;
   for (const company of Object.values(state.companies)) for (const route of company.routes) {
     if (!supported(company, route)) continue;
     const reference = operationRef(company, route); const approval = state.product?.operations[reference];
-    if (enabledOnly && !approval) continue;
+    const session = approval && state.sessions[approval.sessionRef];
+    const staleVersion = Boolean(session && session.protocolVersion !== company.protocolVersion);
+    if (enabledOnly && (!approval || staleVersion)) continue;
+    const subject = session && state.subjects[session.subjectRef];
+    let reauthorization: { scopes: string[]; sessionRef?: string; anonymousSessionRef?: string } | undefined;
+    if (management && staleVersion && session && approval && subject?.companyRef === company.ref) {
+      if (subject.mode === 'anonymous') {
+        if (session.connected) reauthorization = { scopes: [], anonymousSessionRef: session.ref };
+      } else {
+        const replacement = Object.values(state.sessions).find(candidate => candidate.connected && candidate.subjectRef === session.subjectRef &&
+          candidate.accountSlot === session.accountSlot && matchesNegotiatedSession(candidate, company));
+        reauthorization = { scopes: approval.scopes, ...(replacement ? { sessionRef: replacement.ref } : {}) };
+      }
+    }
     const bytes=route.bodySchema===undefined?0:Buffer.byteLength(JSON.stringify(route.bodySchema));
     const includeSchema=route.bodySchema!==undefined&&bytes<=32768&&schemaBytes+bytes<=262144;
     if(includeSchema)schemaBytes+=bytes;
@@ -34,8 +48,11 @@ export function publicOperations(state: PapState, enabledOnly = false): object[]
       ...(route.operationId?{operationId:route.operationId}:{}),...(includeSchema?{bodySchema:route.bodySchema}:route.bodySchemaUnavailable||route.bodySchema!==undefined?{bodySchemaUnavailable:true}:{}),
       pathParameters: [...route.template.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)].map(x => x[1]),
       queryParameters: (route.parameters ?? []).filter(x => x.in === 'query').map(x => ({ name: x.name, required: x.required })),
-      enabled: Boolean(approval), account: approval ? Boolean(state.sessions[approval.sessionRef]?.accountSlot) : false,
+      enabled: Boolean(approval) && !staleVersion, account: Boolean(session?.accountSlot),
+      ...(staleVersion ? { unavailableReason: 'operation_reauthorization_required' } : {}),
+      ...(reauthorization ? { reauthorization } : {}),
       requiresApproval: !isUcpRead(route) && (!['GET','HEAD'].includes(route.method) || Boolean(route.requiresConsent)),
+      ...(isOperationsRoute(company, route) ? { approvalProtocol: 'pap-operations-v3' } : {}),
       blocked: state.product?.disabled?.includes(reference) ?? false });
   }
   return entries;
@@ -46,7 +63,9 @@ export function assertApproval(state: PapState, reference: string, expected: Pro
   const { company, route } = findOperation(state, reference);
   requirePap(company.ref === current.companyRef && route.method === current.method && route.template === current.template && route.resource === current.resource, 'permission_denied');
   const session = state.sessions[current.sessionRef]; const subject = session && state.subjects[session.subjectRef];
-  requirePap(session?.connected && subject?.companyRef === company.ref, 'disconnected');
+  requirePap(session && subject?.companyRef === company.ref, 'disconnected');
+  requirePap(session.protocolVersion === company.protocolVersion, 'operation_reauthorization_required');
+  requirePap(session.connected, 'disconnected');
 }
 export function prepareOperation(state: PapState, input: PapOperationRequest): { operation: Operation; approval: ProductOperationApproval } {
   const approval = state.product?.operations[input.operationRef]; requirePap(approval, 'permission_denied');
@@ -85,7 +104,7 @@ export function prepareDiscoveredOperation(state: PapState, input: PapOperationR
     ...(Object.keys(headers).length ? { headers } : {}) } };
 }
 
-const privateFields = /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|authorization|proxy[_-]?authorization|dpop|poppy[_-]?session|private[_-]?key|client[_-]?secret|client[_-]?assertion|code[_-]?verifier|claim[_-]?secret|callbackRef)$/i;
+const privateFields = /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|authorization|proxy[_-]?authorization|dpop|poppy[_-]?(?:session|approval)|private[_-]?key|client[_-]?secret|client[_-]?assertion|code[_-]?verifier|claim[_-]?secret|callbackRef)$/i;
 export function privateValues(state: PapState, includeOAuthState = true): string[] {
   const values: (string | undefined)[] = [];
   for (const grant of Object.values(state.grants)) values.push(grant.accessToken, grant.refreshToken, grant.dpopKey?.handle);
@@ -100,20 +119,36 @@ export function privateValues(state: PapState, includeOAuthState = true): string
 }
 export function sanitizePublicValue(value: unknown, secrets: readonly string[]): unknown { return redact(value,secrets); }
 /** Angle-bracket documentation placeholders are invalid bearer credential lexemes. */
-function credentialShape(text: string): boolean {
+function credentialShape(text: string, markdown: boolean): boolean {
   if (/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/.test(text)) return true;
-  for (const match of text.matchAll(/(?:^|\s)(?:Bearer|DPoP)\s+(\S+)/g)) {
-    if (!/^<[A-Za-z_][A-Za-z0-9_.-]{0,63}>$/.test(match[1]!)) return true;
+  for (const match of text.matchAll(/(?:^|\s)(Bearer|DPoP)\s+(\S+)/g)) {
+    const value = match[2]!;
+    if (/^<[A-Za-z_][A-Za-z0-9_.-]{0,63}>$/.test(value)) continue;
+    if (markdown && match[1] === 'Bearer') {
+      // Only explicit documentation placeholders may occur in header examples.
+      if (/^(?:\{[a-z_]+\}`?|BASE64URL_TICKET|ticket\|)$/.test(value)) continue;
+      const before = text.slice(Math.max(0, match.index - 32), match.index);
+      const phrase = text.slice(match.index + match[0].length - value.length);
+      if (!/authorization:\s*$/i.test(before) &&
+          /^(?:\p{Script=Han}|(?:Access Token|tokens?|Ticket|download request|reception or distribution)(?=$|[\s,;，。；]|\.(?:\s|$)))/u.test(phrase)) continue;
+    }
+    return true;
   }
   return false;
 }
 /** Only business JSON crosses the tool boundary. Protocol headers and credential-shaped fields do not. */
-function redact(value: unknown, secrets: readonly string[], depth = 0): unknown {
+function redact(value: unknown, secrets: readonly string[], depth = 0, markdown = false): unknown {
   requirePap(depth <= 32, 'unsupported_profile');
-  const sensitive = (text: string) => secrets.some(secret => text.includes(secret)) || credentialShape(text);
+  const sensitive = (text: string) => secrets.some(secret => text.includes(secret)) || credentialShape(text, markdown);
   if (typeof value === 'string' && sensitive(value)) return '[redacted]';
   if (Array.isArray(value)) return value.map(item => redact(item, secrets, depth + 1));
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [sensitive(key) ? '[redacted]' : key, privateFields.test(key) ? '[redacted]' : redact(item, secrets, depth + 1)]));
+  if (value && typeof value === 'object') {
+    const document = (value as Record<string, unknown>).contentType === 'text/markdown';
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      sensitive(key) ? '[redacted]' : key,
+      privateFields.test(key) ? '[redacted]' : redact(item, secrets, depth + 1, document && key === 'content' && typeof item === 'string'),
+    ]));
+  }
   return value;
 }
 export function publicResponse(response: HttpResponse, secrets: readonly string[] = [], maxBytes = 65536): object {

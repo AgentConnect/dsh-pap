@@ -7,7 +7,7 @@ import { AcceptanceError } from './config.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const prefix = "PAP";
 const required = {
-  system: Array.from({ length: 12 }, (_, index) => prefix + '-S' + String(index + 1).padStart(2, '0')),
+  system: Array.from({ length: 13 }, (_, index) => prefix + '-S' + String(index + 1).padStart(2, '0')),
   e2e: Array.from({ length: 5 }, (_, index) => prefix + '-E' + String(index + 1).padStart(2, '0')),
 };
 const accountCases = Array.from({ length: 5 }, (_, index) => 'PAP-A' + String(index + 1).padStart(2, '0'));

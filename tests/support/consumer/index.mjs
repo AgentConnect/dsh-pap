@@ -101,7 +101,7 @@ export function apply(ctx) {
       }
       if (origin === 'agent.agent-network-protocol.com' && path === '/pap/api/protocols' && request.method === 'GET') {
         if (typeof request.getHeader === 'function' && papHeaderObservations.length < 16) papHeaderObservations.push({
-          poppy: Boolean(request.getHeader('poppy-session')), bearer: Boolean(request.getHeader('authorization')),
+          version: request.getHeader('poppy-version'), poppy: Boolean(request.getHeader('poppy-session')), bearer: Boolean(request.getHeader('authorization')),
           signature: Boolean(request.getHeader('signature') || request.getHeader('signature-input')), dpop: Boolean(request.getHeader('dpop')) });
         try {
           const proof = request.getHeader?.('poppy-session');
@@ -191,7 +191,7 @@ export function apply(ctx) {
       const pap = input === 'bearer-on-pap';
       const response = await fetch('https://agent.agent-network-protocol.com/' + (pap ? 'pap' : 'anp') + '/api/protocols', {
         redirect: 'error', signal: AbortSignal.timeout(15000),
-        headers: pap ? { Authorization: 'Bearer ' + originalReadProof } : { 'Poppy-Session': originalReadProof } });
+        headers: pap ? { 'Poppy-Version': '1.0', Authorization: 'Bearer ' + originalReadProof } : { 'Poppy-Session': originalReadProof } });
       await response.body?.cancel();
       return { status: response.status };
     }
@@ -205,7 +205,7 @@ export function apply(ctx) {
     if (method === 'delegation/replay-original-read') {
       if (!originalReadProof) throw new Error('acceptance_original_proof_missing');
       const response = await fetch('https://agent.agent-network-protocol.com/pap/api/protocols', {
-        method: 'GET', redirect: 'error', signal: AbortSignal.timeout(15000), headers: { 'Poppy-Session': originalReadProof } });
+        method: 'GET', redirect: 'error', signal: AbortSignal.timeout(15000), headers: { 'Poppy-Version': '1.0', 'Poppy-Session': originalReadProof } });
       await response.body?.cancel();
       return { status: response.status };
     }

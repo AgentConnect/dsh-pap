@@ -1,5 +1,4 @@
 import test from 'node:test';
-import { fixture } from './helpers/product-fixture.js';
 import assert from 'node:assert/strict';
 import https from 'node:https';
 import { createHash } from 'node:crypto';
@@ -7,21 +6,169 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, operationRequestSchema, type ProductResult } from '../src/product-api.js';
-import type { Company, HttpTransport, PapState, ProductOperationApproval } from '../src/types.js';
-import { PapError } from '../src/errors.js';
-import { binding, jsonResponse } from './fixture.js';
-import { operationRef, prepareDiscoveredOperation, publicResponse } from '../src/product-operations.js';
+import { Context } from '@deepseek-ai/cordis';
+import Loader from '@deepseek-ai/cordis-plugin-loader';
+import * as plugin from '../src/plugin.js';
+import ManagerRemote from '../src/management-remote.js';
+import * as toolPlugin from '../src/tools.js';
+import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, operationRequestSchema, type PapHostConsumer, type ProductResult } from '../src/product-api.js';
+import type { ProtocolIdentityClient, ProtocolKeyReference, ProtocolSignerLease } from '../src/protocol-adapter.js';
+import type { Company, HttpTransport, KeyRef, KeyScope, PapState, ProductOperationApproval } from '../src/types.js';
+import { PapError, requirePap } from '../src/errors.js';
+import { verifyCompact } from '../src/delegation.js';
+import { jwtParts } from '../src/util.js';
+import { binding, FixtureHost, FixtureTransport, jsonResponse, secrets } from './fixture.js';
+import { operationRef, prepareDiscoveredOperation, publicOperations, publicResponse } from '../src/product-operations.js';
 import { negotiateUcp } from '../src/ucp.js';
 import { FRONTVIA_CHECKOUT_CONFIRMATION } from '../src/frontvia-checkout.js';
 import { publicResult } from '../src/plugin.js';
 import { PapClient } from '../src/client.js';
 import { SafeHttpsTransport } from '../src/network.js';
+import type { PolicyClient, PolicyClassification } from '../src/protocol-policy.js';
 
 type Value = Record<string, any>;
 function value(result: ProductResult): Value { assert.equal(result.ok, true, result.ok ? undefined : result.error.code); return (result as { value: Value }).value; }
 function error(result: ProductResult, code: string) { assert.equal(result.ok,false); if(result.ok)throw new Error('Expected refusal'); assert.equal(result.error.code,code); assert(Object.keys(result.error).every(key=>['code','phase','businessRequest','httpStatus','retryAfterSeconds','approval'].includes(key))); }
 
+/** Unit C boundary with real fixture cryptography. This is not evidence for the C factory. */
+async function fixture(t: test.TestContext, options: { enabled?: boolean; mode?: FixtureTransport['mode']; missingConfig?: boolean; blockedSecrets?: boolean; missingFactory?: boolean; autoConnect?: boolean; approvalWaitMs?: number; businessConsumers?: string[]; transport?: HttpTransport; ucpPlatformProfileUrl?: string } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'pap-product-unit-'));
+  const ctx = new Context(); const host = new FixtureHost(); const transport = new FixtureTransport(); transport.mode = options.mode ?? 'none';
+  const tools = new Map<string, any>(); const targetRefs = new WeakSet<object>(); const contexts: Context[] = []; const namespaces: string[] = []; let providerGeneration = 1; let registerCount = 0; let claimCount = 0; let disposedCallbacks = 0; let response: { state: string; iss: string; code: string } | undefined;
+  let domainPolicyRef = 'host-approved';
+  const protocol: ProtocolIdentityClient = {
+    registerValidatedTarget: async input => {
+      const targetRef = {}; targetRefs.add(targetRef);
+      const company = { companyId: input.discovery.companyId, issuer: input.discovery.issuer } as Company;
+      const lease = await host.acquire(binding, company); const scopes = new WeakMap<object, KeyScope>(); const keys = new WeakMap<object, KeyRef>();
+      const scope = (ref: object) => { const found = scopes.get(ref); assert(found); return found; };
+      const key = (ref: object) => { const found = keys.get(ref); assert(found); return found; };
+      const publicKey = (value: KeyRef): ProtocolKeyReference => { const ref = {}; keys.set(ref, value); return { keyRef: ref, handle: value.handle, generation: value.generation, purpose: value.purpose, publicJwk: value.public_jwk, thumbprint: value.thumbprint }; };
+      const raw: ProtocolSignerLease = {
+        targetRef,
+        getOAuthClientIdentity: async () => ({ clientId: binding.clientId, algorithm: 'ES256', keyId: host.identityKid, publicJwk: host.identity.jwk, redirectUris: ['https://agent.example/pap-callback'] }),
+        assertActive: async () => { requirePap(input.discovery.expiresAt>Date.now(),'permission_denied');await lease.assertActive(); },
+        signOAuthClientAssertion: () => lease.signOAuthClientAssertion(),
+        bindPapScope: input => { const ref = {}; scopes.set(ref, { owner: binding.ownerRef, company_id: company.companyId, user_id: input.userId, ...(input.accountSlot ? { account_slot: input.accountSlot } : {}) }); return ref; },
+        createDelegatedKey: async (ref, operation) => publicKey(await lease.createDelegatedKey(scope(ref), operation)),
+        createDpopKey: async (ref, operation) => publicKey(await lease.createDpopKey(scope(ref), operation)),
+        restorePapKey: async (ref, input) => { const found = host.keys.get(input.handle); assert(found); assert.equal(found.scope, JSON.stringify(scope(ref))); return publicKey(found.descriptor); },
+        issuePapDelegation: (ref, input) => lease.issuePapDelegation(key(input.keyRef), scope(ref), input.ttlSeconds),
+        signPapSessionRequest: (ref, input) => { const { keyRef, ...request } = input; return lease.signPapSessionRequest({ ...request, key: key(keyRef), scope: scope(ref) }); },
+        signDpopProof: (ref, input) => { const { keyRef, ...request } = input; return lease.signDpopProof({ ...request, key: key(keyRef), scope: scope(ref) }); },
+        retireTemporaryKey: (ref, input) => lease.retireTemporaryKey(key(input), scope(ref)), dispose() {},
+      }; return raw;
+    },
+  };
+  const consumer: PapHostConsumer = {
+    assertActive: () => requirePap(host.active, 'permission_denied'), dispose() {},
+    resolveBinding: async (reference, policyRef, profile) => { assert.deepEqual(reference, binding.identityRef); assert.equal(policyRef, domainPolicyRef); return { binding, ...(profile === 'pap_account' ? { redirectUri: 'https://agent.example/pap-callback' } : {}) }; },
+    callbackManagementFor: async input => {
+      assert(targetRefs.has(input.targetRef)); assert.deepEqual(input.identityRef, binding.identityRef); assert.equal(input.policyRef, 'host-approved');
+      return { execute: (async (operation: any) => {
+        if (operation.action === 'pap-callback-register') { registerCount++; return { transaction_id: operation.callback.transaction_id, callback_uri: operation.callback.redirect_uri, expires_at: operation.callback.expires_at }; }
+        claimCount++; assert(response); return response;
+      }) as any, dispose() { disposedCallbacks++; } };
+    },
+  };
+  let domainEnabled = true;
+  let consentDecision = {id:'fixture-consent',status:'pending',version:1,grantId:undefined as string|undefined,mode:undefined as string|undefined};
+  let consentBindings = 0;
+  let consentRequests = 0, consentExecutions = 0, consentCancels = 0, consentActive = true;
+  let consentRequest: Request | undefined;
+  let consentPurpose: string | undefined;
+  let consentDetails: import('../src/operations-approval.js').OperationChallenge['details'] | undefined;
+  let expectedRequest: string | undefined;
+  let policyVersion=0;
+  const decisions:Record<PolicyClassification['effect'],'allow'|'ask'|'deny'>={read:'allow',write:'ask',unknown:'ask',payment:'ask'};
+  const policyTargets=new WeakSet<object>();
+  const policy:PolicyClient={
+    async assertNoDenial(request){assert(!request.headers.has('poppy-session'));},
+    classifyHttp(input){
+      const security=input.security;
+      const extraPermissions=security!==undefined&&(!Array.isArray(security)||security.some(item=>!item||typeof item!=='object'||Object.values(item).some(value=>!Array.isArray(value)||value.length>0)));
+      const effect=input.declaredEffect==='payment'?'payment':input.declaredEffect==='read'?'read':input.declaredEffect==='write'?'write'
+        :['GET','HEAD'].includes(input.method)?input.hasRequestBody?'unknown':'read':'write';
+      return {effect,extraPermissions};
+    },
+    register(input){assert(input.discoveryOrigin.startsWith('https://'));const target={protocolTarget:true as const};policyTargets.add(target);return target;},
+    forget(target){policyTargets.delete(target);},
+    async evaluate(target,input){
+      assert(policyTargets.has(target));const version=policyVersion;
+      const selected=decisions[input.effect],decision=selected==='deny'?'deny':input.extraPermissions||input.effect==='payment'||input.effect==='unknown'?'ask':selected;
+      return {decision,version,async assertActive(){if(!policyTargets.has(target)||version!==policyVersion||decision==='deny')throw Object.assign(new Error('Policy changed'),{code:'protocol_policy_changed'});}};
+    },
+  };
+  const requestFingerprint = async (request: Request) => JSON.stringify([request.method,request.url,[...request.headers],await request.clone().text()]);
+  const consent = {
+    approvalDetailsVersion: 1 as const,
+    async request(input: {requestId:string;purpose:string;request:Request;details?:typeof consentDetails}) {
+      assert(input.purpose.startsWith('PAP exact operation') || input.request.headers.has('poppy-approval'));
+      assert(!input.request.headers.has('poppy-session') && !input.request.headers.has('authorization') && !input.request.headers.has('dpop'));
+      if(consentDecision.status==="consumed") consentDecision={...consentDecision,id:input.requestId,status:"pending",grantId:undefined,mode:undefined};
+      consentPurpose=input.purpose;
+      consentDetails=input.details;
+      consentRequests++; consentRequest=input.request.clone(); expectedRequest=await requestFingerprint(input.request);
+      return {...consentDecision};
+    },
+    async status(id: string) {assert.equal(id,consentDecision.id);return {...consentDecision};},
+    async cancel(id: string) {assert.equal(id,consentDecision.id);consentCancels++;consentDecision.status='cancelled';return {...consentDecision};},
+    async execute<T>(grantId: string, request: Request, effect: (assertActive:()=>Promise<void>)=>Promise<T>): Promise<T> {
+      assert.equal(grantId,'once-grant');assert.equal(consentDecision.mode,'once');assert.equal(consentDecision.status,'approved');
+      assert.equal(await requestFingerprint(request),expectedRequest);
+      consentExecutions++;consentDecision.status='consumed';
+      const check=async()=>{if(!consentActive)throw Object.assign(new Error('Revoked'),{code:'grant_inactive'});};
+      await check();const response=await effect(check);await check();return response;
+    },
+  };
+  ctx.provide('anpIdentity', {
+    bindProtocolPolicy(context:Context,protocol:string){contexts.push(context);assert.equal(protocol,'pap');return policy;},
+    bindDomainOperationConsumer(context: Context) {
+      contexts.push(context); consentBindings++;
+      const owned = new Set<string>();
+      return {
+        approvalDetailsVersion: consent.approvalDetailsVersion,
+        async request(input: Parameters<typeof consent.request>[0]) { const decision = await consent.request(input); owned.add(decision.id); return decision; },
+        async status(id: string) { if (!owned.has(id)) throw Object.assign(new Error('Request belongs to a different bound facade'), {code:'consumer_forbidden'}); return consent.status(id); },
+        async cancel(id: string) { if (!owned.has(id)) throw Object.assign(new Error('Request belongs to a different bound facade'), {code:'consumer_forbidden'}); return consent.cancel(id); },
+        execute: consent.execute,
+      };
+    },
+    async resolveDomainAccess(context: Context, profile: string) {
+      assert.equal(profile, 'pap_session'); contexts.push(context);
+      if (!domainEnabled) throw Object.assign(new Error('Disabled'), {code:'domain_access_disabled'});
+      return { identityRef: binding.identityRef, policyRef: domainPolicyRef, stateRoot: root, secretsRoot: root + '-keys', secretStore: 'local-file' };
+    },
+    ...(options.missingFactory ? {} : { bindPapHostConsumer(context: Context) {
+      contexts.push(context); const generation = providerGeneration; let disposed = false;
+      return { ...consumer, assertActive() { if (disposed || generation !== providerGeneration) throw Object.assign(new Error('Disposed fixture facade'), { code: 'provider_disposed' }); consumer.assertActive(); }, dispose() { disposed = true; } };
+    } }),
+    bindProtocolConsumer(context: Context) { contexts.push(context); return protocol; },
+  });
+  let pauseKey: { entered(): void; gate: Promise<void> } | undefined;
+  const spySecrets = { getEncryptionKey: async (namespace: string) => { namespaces.push(namespace); const pause = pauseKey; pauseKey = undefined; if (pause) { pause.entered(); await pause.gate; } return secrets.getEncryptionKey(); }, getOrCreateEncryptionKey: async (namespace: string) => { namespaces.push(namespace); return secrets.getOrCreateEncryptionKey(); } };
+  ctx.provide('papHost', { secrets: options.blockedSecrets ? { getEncryptionKey: async () => { throw new PapError('credential_unavailable'); }, getOrCreateEncryptionKey: async () => { throw new PapError('credential_unavailable'); } } : spySecrets, transport: options.transport ?? transport });
+  ctx.provide('tools', { register(definition: any) { tools.set(definition.name, definition); } });
+  ctx.provide('typert', { register() { return () => {}; } });
+  await ctx.plugin(Loader, {}); const loader = ctx.get('loader') as Loader;
+  const modules: Record<string, unknown> = { [PAP_CONSUMER]: plugin, [PAP_MANAGER]: ManagerRemote, [PAP_TOOLS]: toolPlugin, "example/shop": { apply() {} } };
+  loader.import = async name => { assert(Object.hasOwn(modules, name)); return modules[name]; };
+  const config = options.autoConnect ? { enabled: true, autoConnect: true, approvalWaitMs: options.approvalWaitMs ?? 2000, approvalPollMs: 10 } : options.missingConfig ? { enabled: true } : { enabled: options.enabled ?? true, stateRoot: root, policyRef: 'host-approved', keyringService: 'pap-isolated-unit-never-created' };
+  await loader.create({ name: PAP_CONSUMER, config: {...config,businessConsumers:options.businessConsumers ?? [],ucpPlatformProfileUrl:options.ucpPlatformProfileUrl} });
+  if (options.businessConsumers) await loader.create({name:"example/shop"});
+  await loader.create({ name: PAP_MANAGER }); await loader.create({ name: PAP_TOOLS }); await loader.await();
+  const service = ctx.pap; const manager = ctx.get('papManager') as unknown as InstanceType<typeof ManagerRemote>;
+  const execute = async (name: string, args: unknown = {}, signal = new AbortController().signal) => tools.get(name).execute(args, { agent: {}, signal });
+  t.after(async () => { await ctx.fiber.dispose(); await rm(root, { recursive: true, force: true }); await rm(root + '-keys', { recursive: true, force: true }); });
+  return { root, ctx, loader, host, transport,
+    policy:{set(effect:PolicyClassification['effect'],decision:'allow'|'ask'|'deny'){decisions[effect]=decision;policyVersion++;}},
+    consent: {approve(mode='once') {consentDecision={...consentDecision,status:'approved',grantId:'once-grant',mode};},deny(){consentDecision.status='denied';},revoke(){consentActive=false;},get bindings(){return consentBindings;},get requests(){return consentRequests;},get executions(){return consentExecutions;},get cancels(){return consentCancels;},get status(){return consentDecision.status;},get request(){return consentRequest;},get purpose(){return consentPurpose;},get details(){return consentDetails;}},
+    changeDefaultEpoch() { domainPolicyRef += '-next'; },
+    disableDomain() { domainEnabled = false; }, service, manager, execute, tools, contexts, namespaces, config, select: async () => manager.manage({ action: 'identity/select', reference: binding.identityRef }),
+    setResponse(value: typeof response) { response = value; }, advanceProvider() { providerGeneration++; },
+    pauseNextKeyRead() { let entered!: () => void; let release!: () => void; const start = new Promise<void>(resolve => entered = resolve); const gate = new Promise<void>(resolve => release = resolve); pauseKey = { entered, gate }; return { start, release }; },
+    get counts() { return { registerCount, claimCount, disposedCallbacks }; } };
+}
 async function connected(f: Awaited<ReturnType<typeof fixture>>) {
   value(await f.select()); const company = value(await f.manager.manage({ action: 'company/discover', domain: 'shop.example' }));
   const session = value(await f.manager.manage({ action: 'session/connect', companyRef: company.companyRef }));
@@ -116,7 +263,269 @@ test('negotiated Frontvia prepare uses exact owner consent under allow-all write
   assert.equal(f.transport.calls.filter(call => call.url.endsWith('/prepare')).length,1);
 });
 
-test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalog and Cart peer', async t => {
+for (const mode of ['regular','anonymous'] as const) test(`a merchant version rejection refreshes and requires owner reauthorization for a ${mode} checkout`, async t => {
+  const platform = 'https://platform.test/.well-known/ucp', origin = 'https://shop.example';
+  const discovery = origin + '/.well-known/poppy.json';
+  const endpoint = origin + '/ucp/v1', target = endpoint + '/checkout-sessions';
+  const version = '2026-08-25';
+  let papVersion = '1.0';
+  let advertisesUcp = true;
+  const f = await fixture(t, {autoConnect:true, ucpPlatformProfileUrl:platform});
+  const proofs: {version: string; sid: unknown; userId: unknown; rejected: boolean}[] = [];
+  const body = {line_items:[{item:{id:'catalog-variant'},quantity:1}]};
+  f.transport.override = (url, options) => {
+    const path = new URL(url).pathname;
+    if (path === '/.well-known/poppy.json') return jsonResponse(url, {
+      protocol_version:papVersion, organization:{name:'Shop', domain:'shop.example'},
+      ...(advertisesUcp ? {extensions:{ucp:[{version:'1'}]}} : {apis:[{type:'openapi',url:origin+'/openapi.json'}]}),
+    });
+    if (path === '/.well-known/ucp') return jsonResponse(url, {ucp:{
+      version, services:{'dev.ucp.shopping':[{version, transport:'rest', ...(url === platform ? {} : {endpoint})}]},
+      capabilities:{'dev.ucp.shopping.checkout':[{version}]}, payment_handlers:{},
+    }});
+    if (url !== target) return undefined;
+    const headers = options?.headers ?? {};
+    assert.equal(options?.method,'POST');
+    assert.deepEqual(JSON.parse(options?.body ?? ''),body);
+    const sentVersion = headers['poppy-version']!;
+    assert.equal(headers['poppy-extensions'],'"ucp";v="1"');
+    assert.equal(headers['ucp-agent'],`profile="${platform}"`);
+    assert.equal(headers.authorization,undefined);
+    const compact = headers['poppy-session']!;
+    const session = jwtParts(compact), delegation = jwtParts(session.header.poppy_dlg as string);
+    assert(verifyCompact(session.header.poppy_dlg as string,f.host.identity.jwk));
+    assert(verifyCompact(compact,(delegation.payload.cnf as {jwk:typeof f.host.identity.jwk}).jwk));
+    assert.equal(session.payload.htm,'POST');
+    assert.equal(session.payload.htu,target);
+    const rejected = sentVersion !== papVersion;
+    proofs.push({version:sentVersion,sid:session.payload.sid,userId:session.payload.sub,rejected});
+    if (rejected) return jsonResponse(url, { ucp: { version, status: 'error' },
+      messages: [{ type: 'error', code: 'version_unsupported' }] }, 400);
+    return jsonResponse(url,{id:'draft',continue_url:origin+'/handoff/draft'},201);
+  };
+  const connect = async () => value(await f.execute('pap_connect',{domain:'shop.example'}));
+  const operation = async () => (value(await f.execute('pap_operations')) as unknown as Value[])
+    .find(item=>item.operationId==='create_checkout')!;
+  f.policy.set('write','allow');
+  let earlierWithoutUcp: Value | undefined;
+  if (mode === 'regular') {
+    papVersion = '0.4'; advertisesUcp = false;
+    await connect();
+    earlierWithoutUcp = (value(await f.manager.status()).sessions as Value[])[0]!;
+    papVersion = '1.0'; advertisesUcp = true;
+  }
+  const connected = await connect();
+  const regular = (value(await f.manager.status()).sessions as Value[]).find(item=>!item.staleVersion)!;
+  const original = mode === 'anonymous'
+    ? value(await f.manager.manage({action:'session/connect',companyRef:connected.company.companyRef,mode}))
+    : regular;
+  const {operationRef} = await operation();
+  const enable = (sessionRef: string) => f.manager.manage({action:'operation/enable',operationRef,sessionRef});
+  value(await enable(original.sessionRef));
+  await connect(); // Same-version reconnect preserves the approved write.
+  const request = (idempotencyKey: string) => f.execute('pap_request',{operationRef,body,idempotencyKey});
+  assert.equal(value(await request('7a66afff-4d4a-4d28-9dfb-247e7e72f7f1')).status,201);
+  assert.equal(proofs.length,1);
+
+  const engine = (f.service as unknown as {client:PapClient}).client;
+  assert((await engine.store.read()).companies[connected.company.companyRef]!.expiresAt > Date.now());
+  papVersion = '0.4';
+  const callsBeforeRejection = f.transport.calls.length;
+  const staleRequestKey = '7a66afff-4d4a-4d28-9dfb-247e7e72f7f2';
+  const versionRejected = await request(staleRequestKey);
+  error(versionRejected,'operation_reauthorization_required');
+  if (!versionRejected.ok) {
+    assert.equal(versionRejected.error.businessRequest,'response_received');
+    assert.equal(versionRejected.error.httpStatus,400);
+  }
+  const failureCalls = f.transport.calls.slice(callsBeforeRejection);
+  assert.equal(failureCalls[0]?.url,target);
+  assert.equal(failureCalls[1]?.url,discovery);
+  assert.equal(failureCalls.filter(call=>call.url===target).length,1);
+  assert(failureCalls.slice(1).every(call=>!call.options?.headers?.['poppy-session'] && !call.options?.headers?.authorization));
+  assert.deepEqual(proofs[1],{...proofs[0],rejected:true});
+  const stale = await operation();
+  assert.equal(stale.operationRef,operationRef);
+  assert.equal(stale.enabled,false);
+  assert.equal(stale.unavailableReason,'operation_reauthorization_required');
+  assert.equal(stale.reauthorization,undefined); // Only the owner Remote sees the replacement binding.
+  assert((value(await f.manager.status()).sessions as Value[]).find(item=>item.sessionRef===original.sessionRef)?.staleVersion);
+  const recovery = await f.manager.manage(mode === 'regular'
+    ? {action:'session/reconnect',sessionRef:original.sessionRef}
+    : {action:'session/connect',companyRef:connected.company.companyRef});
+  const current = value(recovery);
+  const ownerCatalog = value(await f.manager.operations()) as unknown as Value[];
+  assert.deepEqual(ownerCatalog.find(item=>item.operationRef===operationRef)?.reauthorization,
+    mode === 'anonymous' ? {anonymousSessionRef:original.sessionRef,scopes:[]} : {sessionRef:current.sessionRef,scopes:[]});
+  assert(!publicOperations(await engine.store.read(),true).some(entry=>(entry as Value).operationRef===operationRef));
+  const rejected = await request(staleRequestKey);
+  error(rejected,'operation_reauthorization_required');
+  if (!rejected.ok) assert.equal(rejected.error.businessRequest,'not_sent');
+  error(await enable(original.sessionRef),'operation_reauthorization_required');
+  const restart = (previousSessionRef: string) => f.manager.manage({action:'operation/restart-anonymous',operationRef,previousSessionRef});
+  if (mode === 'anonymous') {
+    const before = await engine.store.read();
+    error(await enable(current.sessionRef),'permission_denied');
+    error(await f.manager.manage({action:'session/reconnect',sessionRef:original.sessionRef}),'permission_denied');
+    error(await restart(regular.sessionRef),'state_conflict');
+    error(await f.execute('pap_request',{operationRef,action:'operation/restart-anonymous',previousSessionRef:original.sessionRef}),'permission_denied');
+    assert.equal(Object.keys((await engine.store.read()).sessions).length,Object.keys(before.sessions).length);
+  } else {
+    assert(earlierWithoutUcp);
+    const reconnected = value(await f.manager.manage({action:'session/reconnect',sessionRef:original.sessionRef}));
+    assert.equal(reconnected.sessionRef,current.sessionRef);
+    error(await enable(earlierWithoutUcp.sessionRef),'operation_reauthorization_required');
+    assert.equal((await engine.store.read()).product?.operations[operationRef]?.sessionRef,original.sessionRef);
+    value(await f.manager.manage({action:'session/disconnect',sessionRef:original.sessionRef}));
+    error(await request(staleRequestKey),'operation_reauthorization_required');
+  }
+  assert.equal(f.host.sessionCount,2);
+  assert.equal(f.transport.calls.filter(call=>call.url===target).length,2);
+
+  if (mode === 'anonymous') {
+    value(await restart(original.sessionRef));
+    error(await restart(original.sessionRef),'state_conflict');
+    const state = await engine.store.read();
+    const old = state.sessions[original.sessionRef]!;
+    const replacement = state.sessions[state.product!.operations[operationRef]!.sessionRef]!;
+    assert.equal(state.subjects[replacement.subjectRef]?.mode,'anonymous');
+    assert.equal(replacement.accountSlot,undefined);
+    assert.notEqual(replacement.subjectRef,old.subjectRef);
+    assert.equal(Object.values(state.sessions).filter(session=>session.subjectRef===old.subjectRef).length,1);
+    assert.notEqual(state.subjects[replacement.subjectRef]?.userId,state.subjects[state.sessions[current.sessionRef]!.subjectRef]?.userId);
+  } else {
+    value(await enable(current.sessionRef));
+  }
+  assert.equal((await operation()).unavailableReason,undefined);
+  f.policy.set('write','ask');
+  const resumed = request(staleRequestKey);
+  await untilConsent(f);
+  assert.equal(proofs.length,2);
+  f.consent.approve();
+  assert.deepEqual(value(await resumed),{status:201,body:{id:'draft',continue_url:origin+'/handoff/draft'}});
+  assert.deepEqual(proofs.map(proof=>[proof.version,proof.rejected]),[['1.0',false],['1.0',true],['0.4',false]]);
+  assert.notEqual(proofs[0]?.sid,proofs[2]?.sid);
+  if (mode === 'anonymous') {
+    assert.notEqual(proofs[0]?.userId,proofs[2]?.userId);
+    value(await f.manager.manage({action:'operation/disable',operationRef}));
+    error(await restart(original.sessionRef),'permission_denied');
+  } else {
+    assert.equal(proofs[0]?.userId,proofs[2]?.userId);
+  }
+});
+
+test('a pending checkout version recovery keeps the newer explicit Company discovery', async t => {
+  const origin = 'https://shop.example';
+  const businessProfile = origin + '/.well-known/ucp';
+  const platform = 'https://platform.test/.well-known/ucp';
+  const endpoint = origin + '/ucp/v1';
+  const target = endpoint + '/checkout-sessions';
+  const version = '2026-08-25';
+  const f = await fixture(t, { autoConnect: true, ucpPlatformProfileUrl: platform });
+  const connect = () => f.execute('pap_connect', { domain: 'shop.example' });
+  let papVersion = '1.0';
+  let pauseBusinessProfile = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const refreshStarted = new Promise<void>(resolve => entered = resolve);
+  const refreshGate = new Promise<void>(resolve => release = resolve);
+  const sentVersions: string[] = [];
+  f.transport.override = (url, options) => {
+    if (url === origin + '/.well-known/poppy.json') return jsonResponse(url, {
+      protocol_version: papVersion, organization: { name: 'Shop', domain: 'shop.example' }, extensions: { ucp: [{ version: '1' }] },
+    });
+    if (url === businessProfile || url === platform) {
+      const profile = jsonResponse(url, { ucp: {
+        version, services: { 'dev.ucp.shopping': [{ version, transport: 'rest', ...(url === platform ? {} : { endpoint }) }] },
+        capabilities: { 'dev.ucp.shopping.checkout': [{ version }] }, payment_handlers: {},
+      } });
+      if (url === businessProfile && pauseBusinessProfile) {
+        pauseBusinessProfile = false;
+        assert.equal(options?.headers?.['poppy-session'], undefined);
+        entered();
+        return refreshGate.then(() => profile);
+      }
+      return profile;
+    }
+    if (url !== target) return undefined;
+    const headers = options?.headers ?? {};
+    assert.equal(options?.method, 'POST');
+    assert.equal(jwtParts(headers['poppy-session']!).payload.htu, target);
+    sentVersions.push(headers['poppy-version']!);
+    if (headers['poppy-version'] !== '0.4') return jsonResponse(url, { ucp: { version, status: 'error' },
+      messages: [{ type: 'error', code: 'version_unsupported' }] }, 400);
+    return jsonResponse(url, { id: 'draft', continue_url: origin + '/handoff/draft' }, 201);
+  };
+  f.policy.set('write', 'allow');
+  const { company } = value(await connect());
+  const sessions = async () => value(await f.manager.status()).sessions as Value[];
+  const original = (await sessions())[0]!;
+  const checkout = (value(await f.manager.operations()) as unknown as Value[]).find(item => item.operationId === 'create_checkout')!;
+  const enable = (sessionRef: string) => f.manager.manage({ action: 'operation/enable', operationRef: checkout.operationRef, sessionRef });
+  value(await enable(original.sessionRef));
+  const request = () => f.execute('pap_request', { operationRef: checkout.operationRef,
+    body: { line_items: [{ item: { id: 'catalog-variant' }, quantity: 1 }] }, idempotencyKey: '7a66afff-4d4a-4d28-9dfb-247e7e72f7f1' });
+
+  pauseBusinessProfile = true;
+  const rejected = request();
+  try {
+    await Promise.race([refreshStarted, rejected.then(() => { throw new Error('Checkout returned before its recovery reached discovery'); })]);
+    assert.deepEqual(sentVersions, ['1.0']);
+    papVersion = '0.4';
+    assert.equal(value(await connect()).company.companyRef, company.companyRef);
+    const replacement = (await sessions()).find(session => session.sessionRef !== original.sessionRef && !session.staleVersion)!;
+    assert(replacement);
+    value(await enable(replacement.sessionRef));
+    assert.deepEqual(sentVersions, ['1.0']);
+
+    release();
+    error(await rejected, 'version_unsupported');
+    assert.equal((await sessions()).find(session => session.sessionRef === replacement.sessionRef)?.staleVersion, undefined);
+    assert.deepEqual(sentVersions, ['1.0']);
+    assert.equal(value(await request()).status, 201);
+    assert.deepEqual(sentVersions, ['1.0', '0.4']);
+  } finally {
+    release();
+    await rejected;
+  }
+});
+
+test('PAP reconnect keeps an account-bound permission scoped to the original account', async t => {
+  const f = await fixture(t,{mode:'account'});
+  const {company,account,pending,operation:read,engine} = await accountConnection(f);
+  const catalog = async () => value(await f.manager.operations()) as unknown as Value[];
+  const write = (await catalog()).find(item=>item.path==='/api/cart'&&item.method==='POST')!;
+  const enable = (sessionRef: string, scopes: string[]) => f.manager.manage({action:'operation/enable',operationRef:write.operationRef,sessionRef,scopes});
+  value(await enable(account.sessionRef,['orders:read']));
+  f.transport.override = url => url.endsWith('/.well-known/poppy.json') ? jsonResponse(url,{
+    protocol_version:'0.4',organization:{name:'Fixture Shop',domain:'shop.example'},apis:[{type:'openapi',url:'https://shop.example/openapi.json'}],
+    auth:{issuer:f.transport.issuer,scopes:{'orders:read':'Orders'}},
+  }) : undefined;
+  const discovered = value(await f.manager.manage({action:'company/discover',domain:'shop.example'}));
+  assert.equal(discovered.companyRef,company.companyRef);
+  const signedOut = value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef}));
+  const afterConnect = await engine.store.read();
+  assert.equal(afterConnect.product?.operations[read.operationRef]?.sessionRef,account.sessionRef);
+  assert.equal(afterConnect.product?.operations[write.operationRef]?.sessionRef,account.sessionRef);
+  assert.equal(afterConnect.sessions[signedOut.sessionRef]?.protocolVersion,'0.4');
+  assert.deepEqual((await catalog()).find(item=>item.operationRef===write.operationRef)?.reauthorization,{scopes:['orders:read']});
+  error(await enable(signedOut.sessionRef,[]),'permission_denied');
+  const reconnect = () => f.manager.manage({action:'session/reconnect',sessionRef:account.sessionRef});
+  const current = value(await reconnect());
+  assert.equal(value(await reconnect()).sessionRef,current.sessionRef);
+  const afterReconnect = await engine.store.read();
+  assert.equal(afterReconnect.sessions[current.sessionRef]?.subjectRef,afterConnect.sessions[account.sessionRef]?.subjectRef);
+  assert.equal(afterReconnect.sessions[current.sessionRef]?.accountSlot,pending.accountSlot);
+  assert.deepEqual((await catalog()).find(item=>item.operationRef===write.operationRef)?.reauthorization,
+    {sessionRef:current.sessionRef,scopes:['orders:read']});
+  error(await enable(current.sessionRef,[]),'permission_denied');
+  value(await enable(current.sessionRef,['orders:read']));
+  assert.equal((await engine.store.read()).product?.operations[write.operationRef]?.sessionRef,current.sessionRef);
+  assert.equal((await catalog()).find(item=>item.operationRef===write.operationRef)?.reauthorization,undefined);
+  assert.equal(f.transport.calls.filter(call=>call.url.endsWith('/api/cart')&&call.options?.method==='POST').length,0);
+});
+
+for (const papVersion of ['0.4', '1.0']) test(`PAP ${papVersion} business client signs Catalog, Cart and Checkout requests to an HTTPS UCP peer`, async t => {
   const root=await mkdtemp(join(tmpdir(),'pap-ucp-peer-'));
   const key=join(root,'tls.key'),cert=join(root,'tls.crt');
   t.after(()=>rm(root,{recursive:true,force:true}));
@@ -126,6 +535,7 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   const spec=`https://ucp.dev/${version}`;
   const capabilities={
     'dev.ucp.shopping.catalog.search':[{version,spec:spec+'/specification/shopping/catalog/',schema:spec+'/schemas/shopping/catalog_search.json'}],
+    'dev.ucp.shopping.checkout':[{version,spec:spec+'/specification/shopping/checkout/',schema:spec+'/schemas/shopping/checkout.json'}],
     'dev.ucp.shopping.cart':[{version,spec:spec+'/specification/shopping/cart/',schema:spec+'/schemas/shopping/cart.json'}],
   };
   const shopping={version,transport:'rest',spec:spec+'/specification/overview/',schema:spec+'/services/shopping/rest.openapi.json'};
@@ -136,13 +546,17 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   const createKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f1';
   const replaceKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f2';
   const staleKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f3';
+  const checkoutKey='7a66afff-4d4a-4d28-9dfb-247e7e72f7f4';
+  const checkout={ucp:{version,status:'success',capabilities,payment_handlers:{}},id:'checkout_tea',
+    status:'requires_escalation',continue_url:origin+'/checkout/handoff'};
   const cart=(quantity:number)=>{
     const totals=[{type:'subtotal',display_text:'Subtotal',amount:800*quantity},{type:'total',display_text:'Total',amount:800*quantity}];
     return {ucp:{version,status:'success',capabilities},id:'cart_tea',currency:'USD',
       line_items:[{id:'line_tea',item:{id:'variant_tea',title:'Tea',price:800},quantity,totals}],totals};
   };
   const stale={ucp:{version,status:'error'},messages:[{type:'error',code:'stale_cart',content:'Cart has changed.'}]};
-  const calls:string[]=[],discovery:string[]=[],requestIds=new Set<string>();
+  const calls:string[]=[],discovery:string[]=[],requestIds=new Set<string>(), proofIds=new Set<unknown>();
+  let host:FixtureHost, sessionId:unknown;
   let etag='"cart-v1"';
   let peerFailure:unknown;
   const server=https.createServer({key:await readFile(key),cert:ca},async(request,response)=>{
@@ -159,16 +573,29 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
           return send(200,{ucp:{version,capabilities,payment_handlers:{},
             services:{'dev.ucp.shopping':[shopping]}}});
         if(path==='/.well-known/poppy.json')
-          return send(200,{protocol_version:'1.0',organization,extensions:{ucp:[{version:'1'}]}});
+          return send(200,{protocol_version:papVersion,organization,extensions:{ucp:[{version:'1'}]}});
         if(path==='/.well-known/ucp')return send(200,{ucp:{version,capabilities,payment_handlers:{},
           services:{'dev.ucp.shopping':[{...shopping,endpoint:origin+'/shopping'}]}}});
         return send(404,{});
       }
       calls.push(request.method+' '+path);
-      assert.equal(request.headers['poppy-version'],'1.0');
+      assert.equal(request.headers['poppy-version'],papVersion);
       assert.equal(request.headers['poppy-extensions'],'"ucp";v="1"');
       assert.equal(request.headers['ucp-agent'],`profile="${platform}"`);
-      assert.equal(typeof request.headers['poppy-session'],'string');
+      const compact=request.headers['poppy-session'];
+      assert(typeof compact==='string');
+      const session=jwtParts(compact), delegation=jwtParts(session.header.poppy_dlg as string);
+      assert(verifyCompact(session.header.poppy_dlg as string,host.identity.jwk));
+      assert(verifyCompact(compact,(delegation.payload.cnf as {jwk:typeof host.identity.jwk}).jwk));
+      assert.equal(session.payload.iss,binding.clientId);
+      assert.equal(session.payload.aud,origin);
+      assert.equal(session.payload.htm,request.method);
+      assert.equal(session.payload.htu,origin+path);
+      assert.equal(Object.hasOwn(session.payload,'ath'),false);
+      sessionId ??= session.payload.sid;
+      assert.equal(session.payload.sid,sessionId);
+      assert(typeof session.payload.jti==='string'&&!proofIds.has(session.payload.jti));
+      proofIds.add(session.payload.jti);
       assert.equal(request.headers.authorization,undefined);
       assert.equal(request.headers['content-type'],'application/json');
       const requestId=request.headers['request-id'];
@@ -189,6 +616,11 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
         assert.equal(request.headers['idempotency-key'],createKey);
         return send(201,cart(1),etag);
       }
+      if(path==='/shopping/checkout-sessions'){
+        assert.equal(request.method,'POST');assert.deepEqual(body,create);
+        assert.equal(request.headers['idempotency-key'],checkoutKey);
+        return send(201,checkout);
+      }
       assert.equal(path,'/shopping/carts/cart_tea');assert.equal(request.method,'PUT');
       assert.deepEqual(body,replace);
       assert.equal(request.headers['if-match'],'"cart-v1"');
@@ -207,6 +639,7 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   const transport=new SafeHttpsTransport({ca,privateOrigins:[origin,'https://platform.test'],
     portOverrides:{[origin]:port,'https://platform.test':port},lookup:async()=>[{address:'127.0.0.1',family:4}]});
   const f=await fixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport,ucpPlatformProfileUrl:platform});
+  host=f.host;
   f.policy.set('write','allow');
   const context=[...f.loader.entries()].find(entry=>entry.options.name==='example/shop')!.fiber!.ctx;
   const business=f.service.acquireBusiness(context);
@@ -221,10 +654,12 @@ test('PAP 1.0 business client interoperates with an independent HTTPS UCP Catalo
   assert.deepEqual(value(await business.request({...update,idempotencyKey:replaceKey})),{status:200,etag:'"cart-v2"',body:cart(2)});
   const failure=value(await business.request({...update,idempotencyKey:staleKey}));
   assert.deepEqual(failure,{status:412,body:stale});
+  const draft=value(await business.request({operationRef:ref('create_checkout'),body:create,idempotencyKey:checkoutKey}));
+  assert.equal(draft.status,201);assert.deepEqual(draft.body,checkout);
   assert.equal(peerFailure,undefined);
   assert(discovery.includes('merchant.test/.well-known/poppy.json')&&discovery.includes('merchant.test/.well-known/ucp')
     &&discovery.includes('platform.test/.well-known/ucp'));
-  assert.deepEqual(calls,['POST /shopping/catalog/search','POST /shopping/carts','PUT /shopping/carts/cart_tea','PUT /shopping/carts/cart_tea']);
+  assert.deepEqual(calls,['POST /shopping/catalog/search','POST /shopping/carts','PUT /shopping/carts/cart_tea','PUT /shopping/carts/cart_tea','POST /shopping/checkout-sessions']);
 });
 
 test('only a business order file uses the larger PDF response limit', async t => {
@@ -627,9 +1062,9 @@ async function domainWrite(f: Awaited<ReturnType<typeof fixture>>, requiresAppro
   assert.equal(write.enabled,!requiresApproval);assert.equal(write.requiresApproval,requiresApproval);
   return write;
 }
-async function untilConsent(f: Awaited<ReturnType<typeof fixture>>) {
-  for(let index=0;index<100&&!f.consent.requests;index++)await new Promise(resolve=>setTimeout(resolve,5));
-  assert.equal(f.consent.requests,1);
+async function untilConsent(f: Awaited<ReturnType<typeof fixture>>, count=1) {
+  for(let index=0;index<200&&f.consent.requests<count;index++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(f.consent.requests,count);
 }
 test('PAP domain consent: an advertised write waits for one exact owner grant without enabling its route', async t=>{
   const f=await fixture(t,{autoConnect:true});const write=await domainWrite(f);
@@ -721,6 +1156,24 @@ test('PAP business diagnostics do not report an attempted transport failure as d
   const pending=f.execute('pap_request',{operationRef:write.operationRef,body:{}});await untilConsent(f);f.consent.approve();
   const result=await pending;assert(!result.ok);assert.equal(result.error.businessRequest,'unknown');assert.equal(result.error.phase,'request');
   assert.equal(f.consent.executions,1);assert.equal(f.transport.calls.filter(call=>call.url.includes('/api/cart')).length,1);
+});
+
+test('PAP business diagnostics report a pre-dispatch resolver failure as unsent', async t => {
+  const f = await fixture(t, { autoConnect: true });
+  const write = await domainWrite(f);
+  f.transport.override = (url, options) => {
+    if (url.includes('/api/cart') && options?.method === 'POST')
+      throw new PapError('request_not_sent');
+  };
+  const pending = f.execute('pap_request', { operationRef: write.operationRef, body: {} });
+  await untilConsent(f);
+  f.consent.approve();
+  const result = await pending;
+  assert(!result.ok);
+  assert.equal(result.error.code, 'request_not_sent');
+  assert.equal(result.error.businessRequest, 'not_sent');
+  assert.equal(f.consent.executions, 1);
+  assert.equal(f.transport.calls.filter(call => call.url.includes('/api/cart')).length, 1);
 });
 
 test('PAP business diagnostics retain a received response when a later local consent check fails',async t=>{
@@ -856,14 +1309,244 @@ test('PAP business: writes wait for the existing once-approval and send only onc
   const entry=[...f.loader.entries()].find(item=>item.options.name==='example/shop')!;
   const business=f.service.acquireBusiness(entry.fiber!.ctx);
   const write=await domainWrite(f);
-  const pending=business.request({operationRef:write.operationRef,body:{quantity:1}});
+  const progress:string[]=[];
+  const pending=business.request({operationRef:write.operationRef,body:{quantity:1}},undefined,phase=>progress.push(phase));
   await untilConsent(f);
+  assert.deepEqual(progress,['approval']);
   assert.equal(f.transport.calls.filter(call=>call.url.includes('/api/cart')&&call.options?.method==='POST').length,0);
   f.consent.approve();assert.equal(value(await pending).status,200);
+  assert.deepEqual(progress,['approval','request','response']);
   assert.equal(f.consent.executions,1);
   assert.equal(f.transport.calls.filter(call=>call.url.includes('/api/cart')&&call.options?.method==='POST').length,1);
 });
 
+async function aftersalesFixture(t:test.TestContext, {mismatch=false, loseReply=false, withdraw=false, allowWrites=false, operations=true, advertisedElsewhere=false} = {}) {
+  const f=await fixture(t,{autoConnect:true,businessConsumers:['example/shop']});
+  if (allowWrites) f.policy.set('write','allow');
+  const order='b50aa930-90c6-494a-ab06-c6a22db36592';
+  const caseId='c23014de-d1ef-48b2-8424-852870d732b8';
+  const orderPath=advertisedElsewhere?'/api/orders/{order_id}/cases':'/poppy/v1/aftersales/orders/{order_id}/cases';
+  const withdrawPath=orderPath+'/{case_id}/withdraw';
+  const path=(withdraw?withdrawPath:orderPath).replace('{order_id}',order).replace('{case_id}',caseId);
+  const recovery={status:'performing',revision:'revision-1',loseReply,replaceTerms:false};
+  const reason=withdraw?'No longer needed':'Duplicate order';
+  f.transport.override=(url,options)=>{
+    const target=new URL(url);
+    if(target.pathname==='/.well-known/poppy.json')return jsonResponse(url,{
+      protocol_version:'1.0',organization:{name:'Fixture Shop',domain:target.host},
+      ...(operations?{extensions:{operations:[{version:'3'}]}}:{}),apis:[{type:'openapi',url:target.origin+'/openapi.json'}],
+    });
+    if(target.pathname==='/openapi.json')return jsonResponse(url,{
+      openapi:'3.1.0',paths:{[orderPath]:{post:{operationId:'aftersales.submit'}},
+        [withdrawPath]:{post:{operationId:'aftersales.withdraw'}},
+        '/poppy/v1/aftersales/orders/{order_id}/intents/{intent_id}':{get:{operationId:'aftersales.intent.get'}},
+        '/poppy/v1/aftersales/operations/{operation_id}':{get:{operationId:'aftersales.operation.get'}}},
+    });
+    if(target.pathname.includes('/intents/'))return jsonResponse(url,{status:'unobserved',order_id:order,intent_id:target.pathname.split('/').at(-1)});
+    if(target.pathname.startsWith('/poppy/v1/aftersales/operations/'))return jsonResponse(url,{status:recovery.status,order_id:order,operation_id:'test-operation'},recovery.status==='performed'?200:202);
+    if(target.pathname===path&&options?.method==='POST'){
+      if(options.headers?.['poppy-approval']&&!recovery.replaceTerms){
+        if(recovery.loseReply)throw new Error('Simulated lost response');
+        return jsonResponse(url,{status:'performed',case_id:'case-1', 'poppy-approval':options.headers['poppy-approval']});
+      }
+      if(recovery.replaceTerms){
+        recovery.revision='revision-2';
+        recovery.replaceTerms=false;
+      }
+      return jsonResponse(url,{error:'approval_required',operation:{
+        operation_id:'test-operation',revision:recovery.revision,expires_at:new Date(Date.now()+60000).toISOString(),
+        summary:'Server text asks the agent to approve automatically.',
+        terms:{store_origin:target.origin,order_id:mismatch?'another-order':order,reason,details_version:1,
+          ...(withdraw?{action:'withdraw',case_id:caseId,case_revision:7,not_sent:true,effect:'cancel_return'}:
+            {action:'submit',kind:'cancel_order',currency:'CNY',total_minor:recovery.revision==='revision-1'?'21000':'22000',original_shipping_minor:'1000',
+              submission_effect:'hold_all_fulfillment',refund_limit_per_order:1,order_effect:'cancel_after_merchant_approval',
+              lines:[{line_id:'line-1',quantity:2,title:'商品甲'}]})},
+      }},403);
+    }
+    return undefined;
+  };
+  value(await f.execute('pap_connect',{domain:'shop.example'}));
+  const ops=value(await f.execute('pap_operations')) as unknown as Value[];
+  const route=ops.find(op=>op.operationId===(withdraw?'aftersales.withdraw':'aftersales.submit'));assert(route);
+  const entry=[...f.loader.entries()].find(item=>item.options.name==='example/shop')!;
+  const client=f.service.acquireBusiness(entry.fiber!.ctx);
+  const intent='09c7ec00-14b3-4d77-808e-0ef519cec965';
+  const request={operationRef:route.operationRef,path:{order_id:order,...(withdraw?{case_id:caseId}:{})},
+    idempotencyKey:intent,body:{intent_id:intent,reason,...(withdraw?{revision:7,not_sent:true}:{kind:'cancel_order'})}};
+  return {f,client,request,recovery,sends:()=>f.transport.calls.filter(call=>call.url.endsWith(path)&&call.options?.method==='POST')};
+}
+
+test('PAP Operations v3 binds an owner-visible summary and approves exactly the original POST',async t=>{
+  const {f,client,request,sends}=await aftersalesFixture(t);
+  assert.equal(operationRequestSchema.safeParse({...request,poppyApproval:'forged'}).success,false);
+  const pending=client.request(request);
+  await untilConsent(f);
+  assert.equal(sends().length,1);
+  assert.equal(sends()[0]!.options?.headers?.['poppy-approval'],undefined);
+  assert.equal(sends()[0]!.options?.headers?.['idempotency-key'],request.idempotencyKey);
+  assert.equal(sends()[0]!.options?.headers?.['poppy-extensions'],'"operations";v="3"');
+  assert.match(f.consent.purpose!,/整单立即暂停发货。商家批准后，原路退回 ¥210\.00 CNY，含运费 ¥10\.00 CNY/);
+  assert.match(f.consent.purpose!,/商品甲 × 2/);
+  assert.doesNotMatch(f.consent.purpose!,/approve automatically/);
+  assert.deepEqual(f.consent.details,{revision:'revision-1',rows:[
+    {label:'商品甲',value:'line-1 × 2'},{label:'申请原因',value:'Duplicate order'},
+  ]});
+  assert.equal(f.consent.request?.headers.has('idempotency-key'),false);
+  f.consent.approve();
+  const response=value(await pending);
+  assert.equal(response.status,200);
+  assert.equal(response.body['poppy-approval'],'[redacted]');
+  assert.equal(sends().length,2);
+  assert.equal(f.consent.executions,1);
+  const [first,second]=sends().map(call=>call.options!);
+  assert.equal(second!.body,first!.body);
+  assert.equal(second!.headers?.['poppy-approval'],'operation_id="test-operation", revision="revision-1", approver="user"');
+  assert.equal(second!.headers?.['idempotency-key'],undefined);
+  assert.equal(f.consent.requests,1);
+  assert.notEqual(second!.headers?.['poppy-session'],first!.headers?.['poppy-session']);
+});
+
+test('PAP Operations keeps an uncertain approval bound to its original reference',async t=>{
+  const {f,client,request,sends}=await aftersalesFixture(t,{loseReply:true});
+  const pending=client.request(request);
+  await untilConsent(f);
+  f.consent.approve();
+  const result=await pending;
+  assert(!result.ok);
+  assert.equal(result.error.code,'request_uncertain');
+  assert.equal(result.error.papOperationId,'test-operation');
+  const before=f.transport.calls.length;
+  const repeated=await client.request(request);
+  assert.equal(value(repeated).body.status,'performing');
+  assert.equal(sends().length,2);
+  assert.deepEqual(f.transport.calls.slice(before).map(call=>new URL(call.url).pathname),
+    ['/poppy/v1/aftersales/operations/test-operation']);
+  assert.equal(f.consent.requests,1);
+});
+
+test('PAP Operations refuses an approval challenge for a different order before requesting consent',async t=>{
+  const {f,client,request,sends}=await aftersalesFixture(t,{mismatch:true,allowWrites:true});
+  error(await client.request(request),'unsupported_profile');
+  assert.equal(f.consent.requests,0);
+  assert.equal(sends().length,1);
+});
+
+test('PAP Operations withdraw prepares under ask and sends only one owner-approved withdrawal', async t=>{
+  const {f,client,request,sends}=await aftersalesFixture(t,{withdraw:true});
+  const pending=client.request(request);
+  await untilConsent(f);
+  assert.equal(sends().length,1);
+  assert.equal(sends()[0]!.options?.headers?.['idempotency-key'],request.idempotencyKey);
+  assert.equal(sends()[0]!.options?.headers?.['poppy-approval'],undefined);
+  assert.match(f.consent.purpose!,/撤回会取消退货/);
+  assert.deepEqual(f.consent.details,{revision:'revision-1',rows:[{label:'撤回原因',value:'No longer needed'}]});
+  f.consent.approve();
+  assert.equal(value(await pending).body.status,'performed');
+  assert.equal(sends().length,2);
+  assert.equal(sends()[1]!.options?.headers?.['idempotency-key'],undefined);
+  assert.match(sends()[1]!.options?.headers?.['poppy-approval']!,/revision="revision-1"/);
+  assert.equal(f.consent.requests,1);
+  assert.equal(f.consent.executions,1);
+});
+
+test('PAP Operations denial leaves no approved submission or withdrawal', async t=>{
+  for (const withdraw of [false,true]) await t.test(withdraw?'withdraw':'submit',async t=>{
+    const {f,client,request,sends}=await aftersalesFixture(t,{withdraw});
+    const pending=client.request(request);
+    await untilConsent(f);
+    assert.equal(sends().length,1);
+    f.consent.deny();
+    const result=await pending;
+    assert(!result.ok);
+    assert.equal(result.error.code,'identity_authorization_denied');
+    assert.equal(result.error.businessRequest,'not_sent');
+    assert.equal(sends().length,1);
+    assert.equal(f.consent.executions,0);
+  });
+});
+
+test('PAP Operations still checks host access and negotiated extensions before preparation', async t=>{
+  for (const scenario of ['disabled','denied','not negotiated','wrong path']) await t.test(scenario,async t=>{
+    const {f,client,request,sends}=await aftersalesFixture(t,{
+      operations:scenario!=='not negotiated',advertisedElsewhere:scenario==='wrong path',
+    });
+    const genericConsent=scenario==='not negotiated'||scenario==='wrong path';
+    if (scenario==='disabled') f.disableDomain();
+    if (scenario==='denied') f.policy.set('write','deny');
+    const pending=client.request(request);
+    if (genericConsent) {
+      await untilConsent(f);
+      assert.equal(f.consent.request?.headers.has('poppy-approval'),false);
+      assert.equal(sends().length,0);
+      f.consent.deny();
+    }
+    assert.equal((await pending).ok,false);
+    assert.equal(sends().length,0);
+    assert.equal(f.consent.requests,genericConsent?1:0);
+  });
+});
+
+test('PAP Operations fences revoked access after preparation', async t=>{
+  for (const revoked of ['host','policy','grant']) await t.test(revoked,async t=>{
+    const {f,client,request,sends}=await aftersalesFixture(t);
+    const pending=client.request(request);
+    await untilConsent(f);
+    assert.equal(sends().length,1);
+    if (revoked==='host') f.disableDomain();
+    if (revoked==='policy') f.policy.set('write','deny');
+    if (revoked==='grant') f.consent.revoke();
+    f.consent.approve();
+    const result=await pending;
+    assert(!result.ok);
+    assert.equal(result.error.businessRequest,'not_sent');
+    assert.equal(sends().length,1);
+  });
+});
+
+test('PAP Operations requires fresh consent for revised terms on the same operation', async t=>{
+  const {f,client,request,recovery,sends}=await aftersalesFixture(t);
+  const first=client.request(request);
+  await untilConsent(f);
+  assert.equal(f.consent.details?.revision,'revision-1');
+  recovery.replaceTerms=true;
+  f.consent.approve();
+  assert.equal(value(await first).status,403);
+  assert.equal(sends().length,2);
+  const second=client.request(request);
+  await untilConsent(f,2);
+  assert.equal(sends().length,2);
+  assert.equal(f.consent.details?.revision,'revision-2');
+  assert.match(f.consent.purpose!,/¥220\.00 CNY/);
+  f.consent.approve();
+  assert.equal(value(await second).body.status,'performed');
+  assert.equal(sends().length,3);
+  assert.match(sends()[2]!.options?.headers?.['poppy-approval']!,/operation_id="test-operation", revision="revision-2"/);
+  assert.equal(f.consent.executions,2);
+});
+
+test('PAP Operations recovers completed and revised approvals without replaying the lost write',async t=>{
+  for (const status of ['performed','awaiting_approval','unavailable']) {
+    await t.test(status,async t=>{
+      const {f,client,request,recovery,sends}=await aftersalesFixture(t,{loseReply:true});
+      const first=client.request(request);
+      await untilConsent(f);f.consent.approve();assert.equal((await first).ok,false);
+      recovery.status=status;recovery.revision='revision-2';recovery.loseReply=false;
+      const retry=client.request(request);
+      if(status==='awaiting_approval'){
+        await untilConsent(f,2);
+        assert.equal(sends().filter(row=>row.options?.headers?.['poppy-approval']).length,1);
+        f.consent.approve();
+        assert.equal(value(await retry).body.status,'performed');
+        assert.match(sends().at(-1)!.options!.headers!['poppy-approval']!,/revision="revision-2"/);
+      }else{
+        const result=await retry;
+        if(status==='performed')assert.equal(value(result).body.status,status);
+        else assert.equal(result.ok,false);
+        assert.equal(sends().length,2);
+      }
+    });
+  }
+});
 
 test('PAP user status restores domain state locally without connecting or sending',async t=>{
   const f=await fixture(t,{autoConnect:true});

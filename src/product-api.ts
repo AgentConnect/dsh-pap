@@ -21,8 +21,10 @@ export const managementRequestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('identity/select'), reference: identityReferenceSchema }).strict(),
   z.object({ action: z.literal('company/discover'), domain: z.string().min(1).max(253) }).strict(),
   z.object({ action: z.literal('session/connect'), companyRef: ref, mode: z.enum(['regular', 'anonymous']).optional(), accountSlot: ref.optional() }).strict(),
+  z.object({ action: z.literal('session/reconnect'), sessionRef: ref }).strict(),
   z.object({ action: z.literal('session/disconnect'), sessionRef: ref }).strict(),
   z.object({ action: z.literal('operation/enable'), operationRef: ref, sessionRef: ref, scopes: z.array(scope).max(64).optional() }).strict(),
+  z.object({ action: z.literal('operation/restart-anonymous'), operationRef: ref, previousSessionRef: ref }).strict(),
   z.object({ action: z.literal('operation/disable'), operationRef: ref }).strict(),
   z.object({ action: z.literal('account/sign-in'), sessionRef: ref, operationRef: ref, scopes: z.array(scope).min(1).max(64) }).strict(),
   z.object({ action: z.literal('account/collect'), transactionRef: ref }).strict(),
@@ -44,6 +46,8 @@ export interface PapRequestTrace {
   phase: 'prepare' | 'approval' | 'identity' | 'request' | 'response';
   businessRequest: 'not_sent' | 'unknown' | 'response_received';
   httpStatus?: number;
+  /** Company operation reference for querying an after-sales request after an interrupted submission. */
+  papOperationId?: string;
 }
 export type ProductResult = { ok: true; value: unknown } | { ok: false; error: Partial<PapRequestTrace> & { code: string; retryAfterSeconds?: number | string; approval?: { requestId: string; presentation: 'dialog'; status: 'pending' } } };
 
@@ -53,5 +57,5 @@ export interface PapOperationsClient {
   connect(domain: string): Promise<ProductResult>;
   status(): Promise<ProductResult>;
   operations(): Promise<ProductResult>;
-  request(input: unknown, signal?: AbortSignal): Promise<ProductResult>;
+  request(input: unknown, signal?: AbortSignal, onProgress?: (phase:'approval'|'request'|'response') => void): Promise<ProductResult>;
 }

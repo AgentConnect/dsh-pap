@@ -34,7 +34,7 @@ async function pack(directory, destination) {
 }
 
 /** Real DSH CLI + normal package installation. No module-resolution or provider doubles. */
-export async function createRuntime({ identityPackage = process.env.AWIKI_IDENTITY_PACKAGE, subjectEnabled = true, realModel = false, web = false } = {}) {
+export async function createRuntime({ identityPackage = process.env.AWIKI_IDENTITY_PACKAGE, subjectEnabled = true, withAnp = false, realModel = false, web = false } = {}) {
   if (Number(process.versions.node.split('.')[0]) < 24
     || Number(process.versions.node.split('.')[0]) === 24 && Number(process.versions.node.split('.')[1]) < 9)
     throw new AcceptanceError('acceptance_requires_node_24_9');
@@ -122,7 +122,7 @@ export async function createRuntime({ identityPackage = process.env.AWIKI_IDENTI
     await run('npm', ['run', 'build'], { cwd: packageRoot });
     if (!identityPackage) {
       identityPackage = manifest.name === '@agent-network-protocol/dsh-anp-identity'
-        ? await pack(packageRoot, join(root, 'packs')) : '@agent-network-protocol/dsh-anp-identity@0.1.16';
+        ? await pack(packageRoot, join(root, 'packs')) : '@agent-network-protocol/dsh-anp-identity@0.1.18';
     }
     if (!identityPackage.startsWith('@agent-network-protocol/dsh-anp-identity@')) {
       identityPackage = resolve(identityPackage);
@@ -135,6 +135,7 @@ export async function createRuntime({ identityPackage = process.env.AWIKI_IDENTI
     const identitySpec = identityPackage.startsWith('@agent-network-protocol/dsh-anp-identity@')
       ? identityPackage.slice(identityPackage.lastIndexOf('@') + 1) : identityPackage;
     const dependencies = { '@agent-network-protocol/dsh-anp-identity': identitySpec, [consumerName]: fixture };
+    if (withAnp) dependencies['@agent-network-protocol/dsh-anp'] = '0.1.5';
     let subjectTarball = identityPackage;
     if (manifest.name !== '@agent-network-protocol/dsh-anp-identity') {
       subjectTarball = await pack(packageRoot, join(root, 'packs'));
@@ -174,6 +175,8 @@ export async function createRuntime({ identityPackage = process.env.AWIKI_IDENTI
       if (!web) entries.unshift(...['session', 'session-projection', 'agent', 'llm', 'system-prompt', 'tools', 'tool-executor-native', 'agent-loop']
         .map(name => ({ id: 'core-' + name, name: '@deepseek-ai/dsh-' + name,
           ...(name === 'agent-loop' ? { config: { agents: [] } } : {}) })));
+      if (withAnp) entries.push({ id: 'anp', name: '@agent-network-protocol/dsh-anp/plugin',
+        config: { enabled: true, autoConnect: true } });
       if (manifest.name === '@agent-network-protocol/dsh-anp') {
         entries.push({ id: 'anp', name: manifest.name + '/plugin', config: { enabled: subjectEnabled, autoConnect: true } });
       } else {
