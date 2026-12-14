@@ -12,7 +12,7 @@ import { KeyringSecretStore } from './keyring.js';
 import { FileSecretStore, syncDirectory } from './file-secrets.js';
 import { DeviceCallbackHandoff } from './callback-handoff.js';
 import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, identityReferenceSchema, managementRequestSchema, operationRequestSchema, type PapHostConsumer, type PapManagementRequest, type ProductResult, type PapRequestTrace } from './product-api.js';
-import { assertApproval, operationRef, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
+import { assertApproval, operationSession, operationRef, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
 import { httpsUrl, id, matchesNegotiatedSession, sha256 } from './util.js';
 import { isUcpRead } from './ucp.js';
 import { strictJson } from './strict-json.js';
@@ -232,12 +232,12 @@ export class PapService extends Service {
     if(state.product?.operations[reference]?.scopes.length)classification.extraPermissions=true;
     return targets.policy.evaluate(targets.target(company),{url:url??route.template,...classification});
   }
-  private async catalog(enabledOnly: boolean, check: () => void, management = false): Promise<object[]> {
+  private async catalog(enabledOnly: boolean, check: () => void, management = false, business = false): Promise<object[]> {
     check(); const engine = await this.engine(); const state = await engine.store.read();
     check(); this.assertCurrentEngine(engine); await (await this.consumer()).assertActive(); check(); this.assertCurrentEngine(engine);
-    if(!this.config.autoConnect)return this.publicValue(state,publicOperations(state, enabledOnly, management)) as object[];
+    if(!this.config.autoConnect)return this.publicValue(state,publicOperations(state, enabledOnly, management, business)) as object[];
     const operations=[];
-    for(const raw of publicOperations(state, false, management)) {
+    for(const raw of publicOperations(state, false, management, business)) {
       const entry=raw as {operationRef:string;blocked:boolean;unavailableReason?:string};
       const {company}=findOperation(state,entry.operationRef);
       if(!company.discoveryOrigin){
@@ -355,7 +355,7 @@ export class PapService extends Service {
         return run;
       }),
       status: () => this.runPublic(async () => { check(); const result = await this.getStatus(false,business); check(); return result; }),
-      operations: () => this.runPublic(() => this.catalog(!this.config.autoConnect, check)),
+      operations: () => this.runPublic(() => this.catalog(!this.config.autoConnect, check, false, business)),
       request: async (input, signal, onProgress) => {
         const trace: PapRequestTrace = {phase:'prepare',businessRequest:'not_sent'};
         const result = await this.runPublic(async () => {
@@ -428,7 +428,14 @@ export class PapService extends Service {
               }
             },
             ...(operationsApproval ? { operationsApproval } : {}),
-            assertAllowed: state => { checkRequest(); this.credentialHistory.assertUsable(); assertOperation(state); },
+            ...(parsed.data.expectedAskBinding ? {singleOperation:true} : {}),
+            assertAllowed: state => {
+              checkRequest(); this.credentialHistory.assertUsable(); assertOperation(state);
+              if (parsed.data.expectedAskBinding) {
+                const live = state.sessions[prepared.approval.sessionRef];
+                requirePap(live && live.generation === session?.generation, 'state_conflict');
+              }
+            },
             ...((admission||assertConsent)?{assertConsent:async()=>{await assertPolicy();await assertConsent?.();},singleOperation:needsConsent||!['GET','HEAD'].includes(route.method)||effect!=='read'}:{}),
             captureSecrets: (values, credentials) => { for (const value of values) sentSecrets.add(value); if (credentials) this.credentialHistory.observe(credentials); this.credentialHistory.assertUsable(); },
           });
@@ -541,8 +548,7 @@ export class PapService extends Service {
     const { company, route } = findOperation(state, input.operationRef);
     const existing = state.product?.operations[input.operationRef];
     if (existing) assertApproval(state, input.operationRef, existing);
-    const session = existing ? state.sessions[existing.sessionRef] : Object.values(state.sessions).find(value => value.connected && !value.accountSlot
-      && state.subjects[value.subjectRef]?.companyRef === company.ref && matchesNegotiatedSession(value, company));
+    const session = operationSession(state, company, existing);
     requirePap(session?.connected, 'disconnected');
     const approval: ProductOperationApproval = existing ?? {companyRef:company.ref, method:route.method, template:route.template,
       resource:route.resource, sessionRef:session.ref, scopes:[], generation:state.generation};

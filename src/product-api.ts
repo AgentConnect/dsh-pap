@@ -34,6 +34,8 @@ export const managementRequestSchema = z.discriminatedUnion('action', [
 export type PapManagementRequest = z.infer<typeof managementRequestSchema>;
 export const operationRequestSchema = z.object({
   operationRef: ref,
+  // A local precondition. Never forwarded to the merchant.
+  expectedAskBinding: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   path: z.record(z.string(), z.string().max(1024)).optional(),
   query: z.record(z.string(), z.string().max(4096)).optional(),
   body: z.json().optional(),

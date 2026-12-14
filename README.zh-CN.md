@@ -320,3 +320,5 @@ Host 可以在 PAP 插件配置中显式设置 `businessConsumers: ['dsh-frontvi
 ### 本地联调 UCP Ask
 
 商家和客户端均声明 Common REST 与 Ask 能力后，插件可使用公开只读操作 `ask_business`。客户端对协商得到的地址签名，并保留原幂等键。内置 HTTPS 传输在发出请求后释放本地存储锁，收到商家回复后重新检查会话、委托、租约和企业版本。无法报告派发时点的自定义传输仍沿用原有串行逻辑。联调需要配套的 Customer 工作树和支持 Ask 的测试平台 Profile。
+
+已授权的业务插件通过 `operations()` 读取 `ask_business` 当前会话的 `askBinding`。首次请求和重试都要把这个值作为顶层 `expectedAskBinding` 传给 `request()`。PAP 在本地校验，不将该字段发给商家。若实际会话或其代次已变更，请让用户重新提问，勿用新绑定重发原请求。

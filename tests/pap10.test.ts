@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {fixture as productFixture} from './helpers/product-fixture.js';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -482,4 +483,33 @@ test('catalog and checkout require a common Fulfillment parent at the negotiated
   const disjoint = select([catalog],[checkout]);
   assert.deepEqual(disjoint.fulfillmentParents, []);
   assert(!disjoint.capabilities.includes(fulfillment));
+});
+
+test('Ask pins the approved public session even when both sessions stay connected', async t => {
+  const {transport, path, idempotencyKey} = await askFixture(t);
+  const f = await productFixture(t, {autoConnect:true, businessConsumers:['example/shop'], transport, ucpPlatformProfileUrl:platformUrl});
+  const context = [...f.loader.entries()].find(entry => entry.options.name === 'example/shop')!.fiber!.ctx;
+  const sdk = f.service.acquireBusiness(context);
+  const value = (r: {ok:boolean; value?:unknown}) => { assert(r.ok); return r.value as any; };
+  const {company} = value(await sdk.connect('shop.example'));
+  const read = async () => value(await sdk.operations()).find((op:{operationId:string}) => op.operationId === 'ask_business');
+  const first = await read();
+  const other = value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef}));
+  const current = await read();
+  assert.match(current.askBinding, /^[a-f0-9]{64}$/);
+  assert.equal(first.askBinding, current.askBinding);
+  const request = {operationRef:first.operationRef, expectedAskBinding:first.askBinding, idempotencyKey, body:{query:'Does it fit?'}};
+  assert.equal(value(await sdk.request(request)).status, 200);
+  const count = () => transport.calls.filter(c => c.url === path).length;
+  const before = count();
+  value(await f.manager.manage({action:'operation/enable',operationRef:first.operationRef,sessionRef:other.sessionRef}));
+  const next = await read();
+  assert.equal(next.operationRef, first.operationRef);
+  assert.notEqual(next.askBinding, first.askBinding);
+  const stale = await sdk.request(request);
+  assert(!stale.ok && stale.error.code === 'state_conflict' && stale.error.businessRequest === 'not_sent');
+  assert.equal(count(), before);
+  assert.equal(value(await sdk.request({...request,expectedAskBinding:next.askBinding,idempotencyKey:'83b11c34-97a0-4995-bbdc-15199534ddb3'})).status, 200);
+  assert.equal(count(), before + 1);
+  assert.equal(transport.calls.filter(c=>c.url===path).at(-1)?.options?.body,JSON.stringify(request.body));
 });

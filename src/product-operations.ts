@@ -1,6 +1,6 @@
 import { PapError, requirePap } from './errors.js';
 import { httpsUrl, htu, matchesNegotiatedSession, sha256, sha256Hex } from './util.js';
-import { isUcpRead, supportsFrontviaConfirmation } from './ucp.js';
+import { isUcpAsk, isUcpRead, supportsFrontviaConfirmation } from './ucp.js';
 import { FRONTVIA_CONFIRMATION_HEADER } from './frontvia-checkout.js';
 import { strictJson } from './strict-json.js';
 import { orderPdfMaxBytes } from './network.js';
@@ -21,7 +21,20 @@ export function findOperation(state: PapState, reference: string): { company: Co
   }
   throw new PapError('unsafe_destination');
 }
-export function publicOperations(state: PapState, enabledOnly = false, management = false): object[] {
+// Resolve the same approval or implicit public session for discovery and dispatch.
+export function operationSession(state: PapState, company: Company, approval?: ProductOperationApproval) {
+  return approval ? state.sessions[approval.sessionRef] : Object.values(state.sessions).find(session =>
+    session.connected && !session.accountSlot && state.subjects[session.subjectRef]?.companyRef === company.ref &&
+    matchesNegotiatedSession(session, company));
+}
+
+function askBinding(state: PapState, company: Company, reference: string, approval?: ProductOperationApproval) {
+  const session = operationSession(state, company, approval);
+  if (!session?.connected || session.accountSlot || session.protocolVersion !== company.protocolVersion) return;
+  return sha256Hex(JSON.stringify([reference, session.ref, session.generation]));
+}
+
+export function publicOperations(state: PapState, enabledOnly = false, management = false, business = false): object[] {
   const entries: object[] = [];
   let schemaBytes=0;
   for (const company of Object.values(state.companies)) for (const route of company.routes) {
@@ -44,7 +57,8 @@ export function publicOperations(state: PapState, enabledOnly = false, managemen
     const bytes=route.bodySchema===undefined?0:Buffer.byteLength(JSON.stringify(route.bodySchema));
     const includeSchema=route.bodySchema!==undefined&&bytes<=32768&&schemaBytes+bytes<=262144;
     if(includeSchema)schemaBytes+=bytes;
-    entries.push({ operationRef: reference, companyRef: company.ref, method: route.method, channel: route.channel, path: new URL(route.template).pathname.replace(/%7b/gi, '{').replace(/%7d/gi, '}'),
+    const binding = business && isUcpAsk(route) && askBinding(state, company, reference, approval);
+    entries.push({ ...(binding ? {askBinding:binding} : {}), operationRef: reference, companyRef: company.ref, method: route.method, channel: route.channel, path: new URL(route.template).pathname.replace(/%7b/gi, '{').replace(/%7d/gi, '}'),
       ...(route.operationId?{operationId:route.operationId}:{}),...(includeSchema?{bodySchema:route.bodySchema}:route.bodySchemaUnavailable||route.bodySchema!==undefined?{bodySchemaUnavailable:true}:{}),
       pathParameters: [...route.template.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)].map(x => x[1]),
       queryParameters: (route.parameters ?? []).filter(x => x.in === 'query').map(x => ({ name: x.name, required: x.required })),
@@ -75,6 +89,9 @@ export function prepareOperation(state: PapState, input: PapOperationRequest): {
 /** Exact transient approval from the Host consent path; never persists a route permission. */
 export function prepareDiscoveredOperation(state: PapState, input: PapOperationRequest, approval: ProductOperationApproval): { operation: Operation; approval: ProductOperationApproval } {
   const { company, route } = findOperation(state, input.operationRef);
+  if (input.expectedAskBinding !== undefined) {
+    requirePap(isUcpAsk(route) && input.expectedAskBinding === askBinding(state, company, input.operationRef, approval), 'state_conflict');
+  }
   const confirmation = input.checkoutConfirmation;
   requirePap(confirmation === undefined || supportsFrontviaConfirmation(company, route), 'permission_denied');
   const pathNames = [...route.template.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)].map(x => x[1]!);
