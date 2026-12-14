@@ -558,8 +558,9 @@ test('a persisted pre-UCP approval exposes neither a usable binding nor a dispat
     {code:'operation_reauthorization_required'});
 });
 
-for (const mode of ['regular','anonymous'] as const) test(
-  'Ask recovery when extensions change without a protocol version change: '+mode, async t => {
+for (const scenario of ['regular','anonymous','disconnected','new-anonymous'] as const) test(
+  'Ask recovery when extensions change without a protocol version change: '+scenario, async t => {
+    const mode = scenario === 'regular' ? 'regular' : 'anonymous';
     const {transport, path, idempotencyKey} = await askFixture(t);
     const f = await productFixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport,ucpPlatformProfileUrl:platformUrl});
     const context = [...f.loader.entries()].find(entry => entry.options.name === 'example/shop')!.fiber!.ctx;
@@ -593,8 +594,24 @@ for (const mode of ['regular','anonymous'] as const) test(
     } else {
       const oldRef = (await hint()).anonymousSessionRef;
       assert.equal(oldRef,old.sessionRef);
-      const result = await f.manager.manage({action:'operation/restart-anonymous',operationRef,previousSessionRef:oldRef});
-      assert(result.ok,result.ok ? '' : result.error.code);
+      const restart = () => f.manager.manage({action:'operation/restart-anonymous',operationRef,previousSessionRef:oldRef});
+      if (scenario !== 'anonymous') {
+        value(await f.manager.manage({action:'session/disconnect',sessionRef:oldRef}));
+        const state = await engine.store.read();
+        assert.equal(state.subjects[state.sessions[oldRef]!.subjectRef],undefined);
+        assert.equal((await read()).askBinding,undefined);
+        assert.equal((await read()).reauthorization,undefined);
+        assert.deepEqual(await hint(),{scopes:[],anonymousSessionRef:oldRef});
+        const regular = value(await f.manager.status()).sessions.find((s:any)=>!s.anonymous && s.connected);
+        const fresh = value(await f.manager.manage({action:'session/reconnect',sessionRef:regular.sessionRef}));
+        assert.equal((await enable(fresh.sessionRef)).ok,false);
+      }
+      if (scenario === 'new-anonymous') {
+        const next = value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef,mode}));
+        value(await enable(next.sessionRef));
+      } else value(await restart());
+      assert.equal((await restart()).ok,false);
+      assert.equal(await hint(),undefined);
       assert.equal(status.staleVersion,true);
     }
     const next = await read();

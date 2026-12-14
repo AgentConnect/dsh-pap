@@ -12,7 +12,7 @@ import { KeyringSecretStore } from './keyring.js';
 import { FileSecretStore, syncDirectory } from './file-secrets.js';
 import { DeviceCallbackHandoff } from './callback-handoff.js';
 import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, identityReferenceSchema, managementRequestSchema, operationRequestSchema, type PapHostConsumer, type PapManagementRequest, type ProductResult, type PapRequestTrace } from './product-api.js';
-import { assertApproval, matchesOperationSession, operationSession, operationRef, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
+import { assertApproval, matchesOperationSession, operationSession, operationRef, retiredAnonymousAsk, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
 import { httpsUrl, id, matchesNegotiatedSession, sha256 } from './util.js';
 import { isUcpRead } from './ucp.js';
 import { strictJson } from './strict-json.js';
@@ -694,7 +694,9 @@ export class PapService extends Service {
       requirePap(scopes.every(scope => company.scopes.includes(scope)) && (session.accountSlot || scopes.length === 0), 'insufficient_scope');
       const prior = state.product?.operations[input.operationRef];
       const priorSession = prior && state.sessions[prior.sessionRef];
-      if (prior && priorSession && !matchesOperationSession(priorSession, company, route)) {
+      if (prior && retiredAnonymousAsk(state, company, route, prior)) {
+        requirePap(state.subjects[session.subjectRef]?.mode === 'anonymous' && !scopes.length, 'permission_denied');
+      } else if (prior && priorSession && !matchesOperationSession(priorSession, company, route)) {
         requirePap(session.subjectRef === priorSession.subjectRef && session.accountSlot === priorSession.accountSlot &&
           scopes.length === prior.scopes.length && scopes.every(scope => prior.scopes.includes(scope)), 'permission_denied');
         requirePap(matchesNegotiatedSession(session, company), 'operation_reauthorization_required');

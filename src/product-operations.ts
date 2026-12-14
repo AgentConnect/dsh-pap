@@ -42,6 +42,14 @@ function askBinding(state: PapState, company: Company, reference: string, approv
   return sha256Hex(JSON.stringify([reference, session.ref, session.generation]));
 }
 
+// Disconnect erases the anonymous subject, but its approval must still block
+// implicit dispatch until the owner explicitly chooses a fresh anonymous Ask.
+export function retiredAnonymousAsk(state: PapState, company: Company, route: Route, approval: ProductOperationApproval): boolean {
+  const old = state.sessions[approval.sessionRef];
+  return isUcpAsk(route) && approval.companyRef === company.ref && !approval.scopes.length &&
+    !!old && !old.connected && !old.accountSlot && !state.subjects[old.subjectRef];
+}
+
 export function publicOperations(state: PapState, enabledOnly = false, management = false, business = false): object[] {
   const entries: object[] = [];
   let schemaBytes=0;
@@ -49,11 +57,14 @@ export function publicOperations(state: PapState, enabledOnly = false, managemen
     if (!supported(company, route)) continue;
     const reference = operationRef(company, route); const approval = state.product?.operations[reference];
     const session = approval && state.sessions[approval.sessionRef];
-    const staleVersion = Boolean(session && !matchesOperationSession(session, company, route));
+    const retired = approval && retiredAnonymousAsk(state, company, route, approval);
+    const staleVersion = Boolean(retired || (session && !matchesOperationSession(session, company, route)));
     if (enabledOnly && (!approval || staleVersion)) continue;
     const subject = session && state.subjects[session.subjectRef];
     let reauthorization: { scopes: string[]; sessionRef?: string; anonymousSessionRef?: string } | undefined;
-    if (management && staleVersion && session && approval && subject?.companyRef === company.ref) {
+    if (management && retired && session) {
+      reauthorization = { scopes: [], anonymousSessionRef: session.ref };
+    } else if (management && staleVersion && session && approval && subject?.companyRef === company.ref) {
       if (subject.mode === 'anonymous') {
         if (session.connected) reauthorization = { scopes: [], anonymousSessionRef: session.ref };
       } else {
