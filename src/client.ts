@@ -339,7 +339,15 @@ export class PapClient {
         }
       } else requirePap((frozen.scopes?.length ?? 0) === 0, 'reauthorization_required');
       const cooldownKey = resourceCooldownKey(company.companyId, route.resource);
-      const allowed = (current: PapState) => { requirePap(!control.signal?.aborted, 'disconnected'); control.assertAllowed?.(current); this.assertWaitActive(current, waitContext); assertCooldownElapsed(current, cooldownKey, this.clock()); };
+      const assertActive = (current: PapState) => {
+        requirePap(!control.signal?.aborted, 'disconnected');
+        control.assertAllowed?.(current);
+        this.assertWaitActive(current, waitContext);
+      };
+      const allowed = (current: PapState) => {
+        assertActive(current);
+        assertCooldownElapsed(current, cooldownKey, this.clock());
+      };
       const lease = await this.lease(subject, 'pap_session', route.resource, url);
       const delegation = await this.delegation(subject, lease, false, allowed);
       await this.store.transaction(current => allowed(current));
@@ -412,13 +420,17 @@ export class PapClient {
         if (pending) {
           const answer = await pending;
           response = await this.store.transaction(async current => {
-            allowed(current);
+            // A parallel 429 gates new dispatches, not a response already in flight.
+            assertActive(current);
             requirePap(!controller.signal.aborted, 'disconnected');
             await lease.assertActive();
             const live = this.session(current, sessionRef);
+            // Rediscovery advances generation even when the signed destination and metadata are identical.
+            const latest = this.company(current, subject.companyRef);
             requirePap(live.generation === session.generation && live.sid === session.sid &&
               live.subjectRef === subject.ref && !live.accountSlot &&
-              this.company(current, subject.companyRef).generation === company.generation &&
+              latest.metadataDigest === company.metadataDigest && latest.protocolVersion === company.protocolVersion &&
+              latest.routes.some(candidate => isUcpAsk(candidate) && operationRef(latest, candidate) === operationRef(company, route)) &&
               current.delegations[subject.ref]?.generation === delegation.generation, 'state_conflict');
             if (answer.status === 429) recordCooldown(current, cooldownKey, answer, this.clock());
             control.observeBusiness?.('response',answer.status);

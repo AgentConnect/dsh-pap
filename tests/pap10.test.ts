@@ -38,7 +38,7 @@ test('PAP 1.0 discovery negotiates the configured product profile',async()=>{
   assert(!isUcpRead({...company.routes.find(r=>r.operationId==='create_cart')!,policyEvidence:{hasRequestBody:true,declaredEffect:'read'}}));
   const plain=await new PapDiscovery(transport).resolve('shop.example');assert.equal(plain.protocolVersion,'1.0');assert(!plain.ucp);assert(!plain.routes.some(r=>r.channel==='ucp'));
 });
-test('UCP Ask negotiates Common REST independently and signs only the discovered public route',async t=>{
+async function askFixture(t:test.TestContext){
   const endpoint=`${origin}/common/v1`,path=endpoint+'/ask',ask='dev.ucp.common.ask',common='dev.ucp.common';
   const platform=profile();
   Object.assign(platform.ucp.services,{[common]:[{version:UCP_VERSION,transport:'rest'}]});
@@ -64,6 +64,53 @@ test('UCP Ask negotiates Common REST independently and signs only the discovered
   const idempotencyKey='54fdf38e-2454-4db9-bade-f569caa338a9';
   const body=JSON.stringify({query:'Does it fit?',ids:['product-1']});
   const operation={url:path,method:'POST',body,idempotencyKey};
+  return {f,company,route,platform,business,transport,common,ask,endpoint,path,operation,idempotencyKey,body};
+}
+
+for(const change of ['same discovery','new metadata','parallel cooldown'] as const){
+  test('in-flight Ask delivery during '+change, async t=>{
+    const {f,company,route,business,transport,operation,idempotencyKey}=await askFixture(t);
+    const control={operationRef:operationRef(company,route)};
+    let dispatch!:()=>void,finish!:()=>void;
+    const started=new Promise<void>(resolve=>{dispatch=resolve;});
+    const held=new Promise<void>(resolve=>{finish=resolve;});
+    const safe=new SafeHttpsTransport();
+    Object.assign(safe,{request:transport.request.bind(transport),
+      async requestAsk(url:string,options:{headers:Record<string,string>},dispatched:()=>void){
+        dispatched();
+        if(options.headers['idempotency-key']!==idempotencyKey)
+          return {...jsonResponse(url,{},429),headers:{'retry-after':'60'}};
+        dispatch();
+        await held;
+        return jsonResponse(url,{answer:{plain:'Size up once.'}});
+      }});
+    Object.assign(f.client,{transport:safe});
+    const pending=f.client.dispatchPap(f.sessionRef,operation,control);
+    try{
+      await Promise.race([started,pending]);
+      if(change==='parallel cooldown'){
+        const other={...operation,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'};
+        await assert.rejects(f.client.dispatchPap(f.sessionRef,other,control),{code:'rate_limited'});
+      }else{
+        if(change==='new metadata') Object.assign(business.ucp,{revision:2});
+        await f.client.resolvePapCompany('shop.example');
+        const next=(await f.client.store.read()).companies[f.companyRef]!;
+        assert.notEqual(next.generation,company.generation);
+        assert.equal(next.metadataDigest===company.metadataDigest,change==='same discovery');
+      }
+    }finally{finish();}
+    if(change==='new metadata') await assert.rejects(pending,{code:'state_conflict'});
+    else assert.equal((await pending).status,200);
+    if(change==='parallel cooldown'){
+      const cooldowns=Object.values((await f.client.store.read()).cooldowns);
+      assert.equal(cooldowns.length,1);
+      assert.ok(Number(cooldowns[0]!.notBeforeMs)>Date.now());
+    }
+  });
+}
+
+test('UCP Ask negotiates Common REST independently and signs only the discovered public route',async t=>{
+  const {f,company,route,platform,business,transport,common,ask,endpoint,path,operation,idempotencyKey,body}=await askFixture(t);
   await f.client.dispatchPap(f.sessionRef,operation,{operationRef:operationRef(company,route)});
   const request=transport.calls.at(-1)!;
   assert.equal(request.url,path);
