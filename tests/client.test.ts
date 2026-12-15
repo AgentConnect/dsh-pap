@@ -140,8 +140,8 @@ test('F-T07 independent clients merge a concurrent refresh and resource/AS nonce
   let release:()=>void=()=>{};let entered:()=>void=()=>{};let observed:()=>void=()=>{};
   const started=new Promise<void>(resolve=>entered=resolve);const waiting=new Promise<void>(resolve=>observed=resolve);
   const transaction=restarted.store.transaction.bind(restarted.store);
-  restarted.store.transaction=async fn=>transaction(state=>{
-    const result=fn(state);if(state.grants[grant.grantRef]?.status==='refreshing')observed();return result;
+  restarted.store.transaction=async fn=>transaction((state,refreshCooldowns)=>{
+    const result=fn(state,refreshCooldowns);if(state.grants[grant.grantRef]?.status==='refreshing')observed();return result;
   });
   f.transport.override=(url,options)=>{
     if(url.endsWith('/token')&&new URLSearchParams(options!.body).get('grant_type')==='refresh_token'){

@@ -203,14 +203,20 @@ export class PapClient {
     if (context.transactionRef) { const transaction = state.transactions[context.transactionRef]; requirePap(transaction?.status === (context.pendingTransaction ? 'pending' : 'exchanging') && transaction.expiresAt > this.clock() && transaction.accountSlot === context.accountSlot && transaction.accountEpoch === context.accountEpoch, 'reauthorization_required'); }
     if (context.grantRef) { const grant = state.grants[context.grantRef]; requirePap(grant && grant.generation === context.grantGeneration && grant.status === (context.allowSignedOut ? 'revocation_pending' : 'refreshing'), 'state_conflict'); }
   }
+  // A pinned SDK request can reject a long wait before entering the main transaction.
+  // Short waits and every actual dispatch still pass through the normal admission path.
+  checkCooldown(state: PapState, key: string): bigint {
+    const remaining = remainingCooldownMs(state, key, this.clock());
+    if (remaining > BigInt(this.options.inlineCooldownWaitMs ?? 1500)) throw cooldownError(state, key, this.clock());
+    return remaining;
+  }
   private async awaitCooldown(key: string, context: WaitContext): Promise<void> {
     const controller = new AbortController(); const waiter = { controller, context }; this.cooldownWaiters.add(waiter);
     try {
       for (;;) {
         if (controller.signal.aborted) throw controller.signal.reason;
-        const state = await this.store.read(); this.assertWaitActive(state, context); const remaining = remainingCooldownMs(state, key, this.clock());
+        const state = await this.store.read(); this.assertWaitActive(state, context); const remaining = this.checkCooldown(state, key);
         if (remaining === 0n) return;
-        if (remaining > BigInt(this.options.inlineCooldownWaitMs ?? 1500)) throw cooldownError(state, key, this.clock());
         try { await delay(Math.min(Number(remaining), 50), undefined, { signal: controller.signal }); }
         catch { if (controller.signal.aborted) throw controller.signal.reason; throw new PapError('disconnected'); }
       }
@@ -394,9 +400,10 @@ export class PapClient {
       try {
         // Same lock orders local disconnect/signout versus actual dispatch. No await between final CAS and HTTP start.
         let pending: Promise<HttpResponse> | undefined;
-        const immediate = await this.store.transaction(async current => {
+        const immediate = await this.store.transaction(async (current, refreshCooldowns) => {
           try { await lease.assertActive(); await dpopLease?.assertActive(); } catch { throw new PapError('permission_denied'); }
           await control.assertConsent?.();
+          await refreshCooldowns();
           if (control.operationsApproval) requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
           allowed(current); requirePap(!controller.signal.aborted, 'disconnected');
           const currentSession = this.session(current, sessionRef);
@@ -424,12 +431,7 @@ export class PapClient {
         if (pending) {
           const answer = await pending;
           control.observeBusiness?.('response',answer.status);
-          // The original resource's cooldown must survive a rejected delivery transaction.
-          if (answer.status === 429) {
-            const receivedAt = this.clock();
-            await this.store.transaction(current => recordCooldown(current, cooldownKey, answer, receivedAt));
-          }
-          response = await this.store.transaction(async current => {
+          const validateDelivery = async (current: PapState) => {
             // A parallel 429 gates new dispatches, not a response already in flight.
             assertActive(current);
             requirePap(!controller.signal.aborted, 'disconnected');
@@ -443,7 +445,14 @@ export class PapClient {
               latest.routes.some(candidate => isUcpAsk(candidate) && operationRef(latest, candidate) === operationRef(company, route)) &&
               current.delegations[subject.ref]?.generation === delegation.generation, 'state_conflict');
             return answer;
-          });
+          };
+          if (answer.status === 429) {
+            await this.store.recordAskCooldown(cooldownKey, answer, this.clock());
+            const current = await this.store.askSnapshot();
+            await validateDelivery(current);
+            throw cooldownError(current, cooldownKey, this.clock());
+          }
+          response = await this.store.transaction(validateDelivery);
         } else {
           requirePap(immediate, 'request_uncertain');
           response = immediate;

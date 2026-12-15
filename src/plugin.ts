@@ -5,6 +5,7 @@ import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import type { Binding, HttpTransport, IdentityRef, PapState, ProductOperationApproval, Operation } from './types.js';
 import type { CallbackHandoff, HostSecretStore } from './host.js';
 import { PapClient } from './client.js';
+import { resourceCooldownKey } from './cooldown.js';
 import { ProtocolIdentityHost, type ProtocolIdentityClient } from './protocol-adapter.js';
 import { SafeHttpsTransport } from './network.js';
 import { PapError, requirePap, type PapAuthHint } from './errors.js';
@@ -363,7 +364,8 @@ export class PapService extends Service {
         requirePap(business || parsed.data.checkoutConfirmation === undefined, 'permission_denied');
         const engine = await this.engine(); const pin = this.credentialHistory.begin();
         try {
-        const snapshot = await engine.store.read(); requirePap(snapshot.credentialVault?.completeness==='complete','credential_history_incomplete');
+        const snapshot = parsed.data.expectedAskBinding ? await engine.store.askSnapshot() : await engine.store.read();
+        requirePap(snapshot.credentialVault?.completeness==='complete','credential_history_incomplete');
         const { company, route } = findOperation(snapshot, parsed.data.operationRef);
         // Business clients receive a binding from operations(). A missing pin
         // cannot distinguish a fresh question from a retry on a new session.
@@ -410,6 +412,10 @@ export class PapService extends Service {
         };
         await assertPolicy();
         checkRequest(); this.credentialHistory.assertUsable();
+        if (parsed.data.expectedAskBinding) {
+          assertOperation(snapshot);
+          engine.checkCooldown(snapshot, resourceCooldownKey(company.companyId, route.resource));
+        }
         const sentSecrets = new Set(privateValues(snapshot));
         if (operationsKey) {
           requirePap(!this.operationsInFlight.has(operationsKey), 'state_conflict');

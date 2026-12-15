@@ -3,16 +3,23 @@ import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import lockfile from 'proper-lockfile';
 import type { HostSecretStore } from './host.js';
-import type { PapState } from './types.js';
+import { recordCooldown } from './cooldown.js';
+import type { HttpResponse, PapState } from './types.js';
 import { PapError, requirePap } from './errors.js';
 import { syncDirectory } from './file-secrets.js';
 import { ensureCredentialVault } from './credential-history.js';
 const empty = (): PapState => ({ schemaVersion: 1, generation: 0, companies: {}, subjects: {}, sessions: {}, delegations: {}, grants: {}, transactions: {}, nonces: {}, cooldowns: {}, retirements: {}, accountSlots: {}, delegationAttempts: {},credentialVault:{version:1,completeness:'complete',entries:{},blocked:false} });
 
+const lockOptions = { stale: 30000, update: 5000, retries: { retries: 80, minTimeout: 10, maxTimeout: 100 } };
+
 /** Encrypted, cross-process serialized transactions. The master key stays in Host secret storage. */
 export class PapStore {
   private readonly path: string;
-  constructor(readonly root: string, private readonly secrets: HostSecretStore, private readonly namespace: string) { this.path = join(root, 'pap-state.enc'); }
+  private readonly askPath: string;
+  constructor(readonly root: string, private readonly secrets: HostSecretStore, private readonly namespace: string) {
+    this.path = join(root, 'pap-state.enc');
+    this.askPath = join(root, 'pap-ask-cooldowns.enc');
+  }
   private async key(existing: boolean): Promise<Buffer> {
     try {
       const material = existing ? await this.secrets.getEncryptionKey(`pap/${this.namespace}`) : await this.secrets.getOrCreateEncryptionKey(`pap/${this.namespace}`);
@@ -21,54 +28,98 @@ export class PapStore {
       requirePap(key.length === 32, 'credential_unavailable'); return key;
     } catch { throw new PapError('credential_unavailable'); }
   }
-  async transaction<T>(fn: (state: PapState) => T | Promise<T>): Promise<T> {
+  private async bytes(path: string): Promise<Buffer | undefined> {
+    try { return await readFile(path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new PapError('state_corrupt'); }
+  }
+  private decrypt(bytes: Buffer, key: Buffer, kind: 'state' | 'ask-cooldowns') {
+    try {
+      requirePap(bytes.length > 33 && bytes.subarray(0, 5).toString() === 'PAP01', 'state_corrupt');
+      const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(5, 17));
+      decipher.setAAD(Buffer.from(`pap-${kind}/1/${this.namespace}`));
+      decipher.setAuthTag(bytes.subarray(17, 33));
+      return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(33)), decipher.final()]).toString());
+    } catch { throw new PapError('state_corrupt'); }
+  }
+  private async save(kind: 'state' | 'ask-cooldowns', key: Buffer, value: PapState | PapState['cooldowns']) {
+    const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from(`pap-${kind}/1/${this.namespace}`));
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
+    const temp = join(this.root, `.pap-${randomBytes(12).toString('hex')}.tmp`);
+    try {
+      const file = await open(temp, 'wx', 0o600);
+      try { await file.writeFile(Buffer.concat([Buffer.from('PAP01'), iv, cipher.getAuthTag(), encrypted])); await file.sync(); } finally { await file.close(); }
+      await rename(temp, kind === 'state' ? this.path : this.askPath);
+      await syncDirectory(this.root);
+    } finally { await rm(temp, { force: true }); }
+  }
+  private decodeState(bytes: Buffer, key: Buffer): PapState {
+    try {
+      const state: PapState = this.decrypt(bytes, key, 'state');
+      requirePap(state.schemaVersion === 1 && Number.isSafeInteger(state.generation) && state.companies && state.subjects && state.sessions && state.delegations && state.grants && state.transactions && state.nonces && state.retirements, 'state_corrupt');
+      // Additive migration of the first private candidate; closed slots stay closed.
+      state.accountSlots ??= {}; state.delegationAttempts ??= {}; state.cooldowns ??= {};
+      for (const grant of Object.values(state.grants)) {
+        grant.accountEpoch ??= 1;
+        const slot = state.accountSlots[grant.accountSlot] ??= { subjectRef: grant.subjectRef, epoch: grant.accountEpoch, signedOut: false };
+        if (['signed_out','revocation_pending'].includes(grant.status)) slot.signedOut = true;
+      }
+      for (const tx of Object.values(state.transactions)) {
+        tx.accountEpoch ??= 1;
+        const slot = state.accountSlots[tx.accountSlot] ??= { subjectRef: tx.subjectRef, epoch: tx.accountEpoch, signedOut: false };
+        if (slot.signedOut) { tx.status = 'cancelled'; tx.verifier = ''; delete tx.callbackRef; }
+      }
+      ensureCredentialVault(state);
+      return state;
+    } catch { throw new PapError('state_corrupt'); }
+  }
+  private async mergeAskCooldowns(state: PapState, key: Buffer) {
+    const bytes = await this.bytes(this.askPath);
+    if (!bytes) return;
+    const records: PapState['cooldowns'] = this.decrypt(bytes, key, 'ask-cooldowns');
+    for (const [resource, record] of Object.entries(records)) {
+      const current = state.cooldowns[resource];
+      if (!current || BigInt(record.notBeforeMs) > BigInt(current.notBeforeMs)) state.cooldowns[resource] = record;
+    }
+  }
+  // Only for rejecting a request. Sending or delivering business data still requires the main lock.
+  async askSnapshot(): Promise<PapState> {
+    const key = await this.key(true);
+    try {
+      const bytes = await this.bytes(this.path);
+      requirePap(bytes, 'state_corrupt');
+      const state = this.decodeState(bytes, key);
+      await this.mergeAskCooldowns(state, key);
+      return state;
+    } finally { key.fill(0); }
+  }
+  // A shopping request can hold the main lock beyond its retry budget. Serialize only
+  // Ask writers here. Readers see either complete encrypted file via atomic rename.
+  async recordAskCooldown(resource: string, response: HttpResponse, receivedAt: number): Promise<void> {
+    const key = await this.key(true);
+    try {
+      const release = await lockfile.lock(this.askPath, { ...lockOptions, realpath: false });
+      try {
+        const state = empty();
+        await this.mergeAskCooldowns(state, key);
+        recordCooldown(state, resource, response, receivedAt);
+        await this.save('ask-cooldowns', key, state.cooldowns);
+      } finally { await release(); }
+    } finally { key.fill(0); }
+  }
+  async transaction<T>(fn: (state: PapState, refreshCooldowns: () => Promise<void>) => T | Promise<T>): Promise<T> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
-    const release = await lockfile.lock(this.root, { realpath: true, stale: 30000, update: 5000, retries: { retries: 80, minTimeout: 10, maxTimeout: 100 } });
+    const release = await lockfile.lock(this.root, { ...lockOptions, realpath: true });
     let key: Buffer | undefined;
     try {
-      let bytes: Buffer | undefined;
-      try { bytes = await readFile(this.path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new PapError('state_corrupt'); }
+      const bytes = await this.bytes(this.path);
       key = await this.key(bytes !== undefined);
-      let state: PapState;
-      try {
-        if (!bytes) state = empty();
-        else {
-        requirePap(bytes.length > 33 && bytes.subarray(0, 5).toString() === 'PAP01', 'state_corrupt');
-        const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(5, 17));
-        decipher.setAAD(Buffer.from(`pap-state/1/${this.namespace}`));
-        decipher.setAuthTag(bytes.subarray(17, 33));
-        state = JSON.parse(Buffer.concat([decipher.update(bytes.subarray(33)), decipher.final()]).toString());
-        requirePap(state.schemaVersion === 1 && Number.isSafeInteger(state.generation) && state.companies && state.subjects && state.sessions && state.delegations && state.grants && state.transactions && state.nonces && state.retirements, 'state_corrupt');
-        // Additive migration of the first private candidate; closed slots stay closed.
-        state.accountSlots ??= {}; state.delegationAttempts ??= {}; state.cooldowns ??= {};
-        for (const grant of Object.values(state.grants)) {
-          grant.accountEpoch ??= 1;
-          const slot = state.accountSlots[grant.accountSlot] ??= { subjectRef: grant.subjectRef, epoch: grant.accountEpoch, signedOut: false };
-          if (['signed_out','revocation_pending'].includes(grant.status)) slot.signedOut = true;
-        }
-        for (const tx of Object.values(state.transactions)) {
-          tx.accountEpoch ??= 1;
-          const slot = state.accountSlots[tx.accountSlot] ??= { subjectRef: tx.subjectRef, epoch: tx.accountEpoch, signedOut: false };
-          if (slot.signedOut) { tx.status = 'cancelled'; tx.verifier = ''; delete tx.callbackRef; }
-        }
-        ensureCredentialVault(state);
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') state = empty();
-        else throw new PapError('state_corrupt');
-      }
-      const result = await fn(state);
+      const state = bytes ? this.decodeState(bytes, key) : empty();
+      const refreshCooldowns = () => this.mergeAskCooldowns(state, key!);
+      await refreshCooldowns();
+      const result = await fn(state, refreshCooldowns);
       state.generation++;
-      const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', key, iv);
-      cipher.setAAD(Buffer.from(`pap-state/1/${this.namespace}`));
-      const encrypted = Buffer.concat([cipher.update(JSON.stringify(state)), cipher.final()]);
-      const temp = join(this.root, `.pap-${randomBytes(12).toString('hex')}.tmp`);
-      try {
-        const file = await open(temp, 'wx', 0o600);
-        try { await file.writeFile(Buffer.concat([Buffer.from('PAP01'), iv, cipher.getAuthTag(), encrypted])); await file.sync(); } finally { await file.close(); }
-        await rename(temp, this.path);
-        await syncDirectory(this.root);
-      } finally { await rm(temp, { force: true }); }
+      await this.save('state', key, state);
       return structuredClone(result);
     } finally { key?.fill(0); await release(); }
   }

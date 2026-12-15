@@ -4,14 +4,17 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import https from 'node:https';
+import type {ServerResponse} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {resourceCooldownKey} from '../src/cooldown.js';
 import {PapDiscovery} from '../src/discovery.js';
 import {SafeHttpsTransport} from '../src/network.js';
 import {PapClient} from '../src/client.js';
 import {isUcpRead,negotiateUcp,UCP_VERSION} from '../src/ucp.js';
 import {operationRef,prepareOperation,publicOperations} from '../src/product-operations.js';
-import {binding,FixtureHost,FixtureTransport,jsonResponse,secrets} from './fixture.js';
+import {binding,FixtureHost,FixtureTransport,jsonResponse,secretKey,secrets} from './fixture.js';
 import {jwtParts} from '../src/util.js';
 const origin='https://shop.example';
 const platformUrl='https://agent.example/ucp-platform';
@@ -128,8 +131,8 @@ async function connectAskSdk(t:test.TestContext,safe:SafeHttpsTransport,idempote
   return {f,sdk,value,request,operationRef,sessionRef};
 }
 
-for(const body of ['stalled','interrupted'] as const){
-  test('HTTPS Ask honors Retry-After with '+body+' response body',async t=>{
+for(const body of ['stalled','interrupted','busy store'] as const){
+  test('HTTPS Ask honors Retry-After with '+body,async t=>{
     const {transport,idempotencyKey}=await askFixture(t);
     const root=await mkdtemp(join(tmpdir(),'pap-ask-429-'));
     t.after(()=>rm(root,{recursive:true,force:true}));
@@ -137,10 +140,20 @@ for(const body of ['stalled','interrupted'] as const){
       '-out',join(root,'crt'),'-days','1','-subj','/CN=shop.example','-addext','subjectAltName=DNS:shop.example'],{stdio:'ignore'});
     const ca=await readFile(join(root,'crt'));
     let sends=0;
+    let receiveAsk!: (response:ServerResponse)=>void;
+    const firstAsk=new Promise<ServerResponse>(resolve=>{receiveAsk=resolve;});
+    let finishShopping: (()=>void)|undefined;
     const server=https.createServer({key:await readFile(join(root,'key')),cert:ca},(req,res)=>{
-      assert.equal(req.url,'/common/v1/ask');
       req.resume();
+      if(req.url==='/ucp/v1/catalog/search'){
+        // The signed shopping request holds the main store lock through the response.
+        finishShopping=()=>{res.writeHead(200,{'content-type':'application/json'});res.end('{}');};
+        void firstAsk.then(ask=>{ask.writeHead(429,{'retry-after':'60'});ask.end('{}');});
+        return;
+      }
+      assert.equal(req.url,'/common/v1/ask');
       if(++sends>1) return res.end('{}');
+      if(body==='busy store') return receiveAsk(res);
       res.writeHead(429,{'retry-after':'60','content-type':'application/json'});
       // Never send the final chunk. A broken error body must not undo the header.
       res.write('{"answer":',()=>{if(body==='interrupted') res.destroy();});
@@ -149,13 +162,25 @@ for(const body of ['stalled','interrupted'] as const){
     t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
     const address=server.address();
     assert(address && typeof address!=='string');
-    const safe=new SafeHttpsTransport({ca,timeoutMs:2500,privateOrigins:[origin],
+    const safe=new SafeHttpsTransport({ca,timeoutMs:body==='busy store'?10000:2500,privateOrigins:[origin],
       portOverrides:{[origin]:address.port},lookup:async()=>[{address:'127.0.0.1',family:4}]});
-    // Keep discovery local and drive the actual signed Ask through HTTPS.
-    Object.assign(safe,{request:transport.request.bind(transport)});
-    const {sdk,request}=await connectAskSdk(t,safe,idempotencyKey);
-    const result=await sdk.request(request);
+    // Keep discovery local and drive signed business requests through HTTPS.
+    const send=safe.request.bind(safe);
+    Object.assign(safe,{request:(url:string,options:Parameters<typeof send>[1])=>
+      url.endsWith('/catalog/search')?send(url,options):transport.request(url,options)});
+    const {sdk,request,value}=await connectAskSdk(t,safe,idempotencyKey);
+    const catalog=value(await sdk.operations()).find((op:any)=>op.operationId==='search_catalog');
+    const pending=sdk.request(request);
+    let shopping;
+    if(body==='busy store'){
+      await Promise.race([firstAsk,pending]);
+      shopping=sdk.request({operationRef:catalog.operationRef,body:{query:'cup'},idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be09'});
+    }
+    const result=await pending;
+    // A retry must be rejected while shopping is still holding the main lock.
     const next=await sdk.request({...request,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'});
+    finishShopping?.();
+    if(shopping) assert((await shopping).ok);
     assert(!result.ok);
     assert.equal(result.error.code,'rate_limited');
     assert.equal(result.error.businessRequest,'response_received');
@@ -166,6 +191,48 @@ for(const body of ['stalled','interrupted'] as const){
     assert(Number(next.error.retryAfterSeconds)>0 && Number(next.error.retryAfterSeconds)<=Number(result.error.retryAfterSeconds));
   });
 }
+
+test('Ask 429 survives a stale shopping commit and a new Node process without shortening older windows',async t=>{
+  const {f,company,route,operation}=await askFixture(t);
+  const resource=resourceCooldownKey(company.companyId,route.resource);
+  const catalog=resourceCooldownKey(company.companyId,origin+'/ucp/v1');
+  const now=Date.now();
+  const limited=(seconds:string)=>jsonResponse(operation.url,{},429,{'retry-after':seconds});
+  const store=f.client.store;
+  await store.transaction(async state=>{
+    state.cooldowns[catalog]={notBeforeMs:String(now+120000),generation:7};
+    await Promise.all([
+      store.recordAskCooldown(resource,limited('60'),now),
+      store.recordAskCooldown(resource,limited('5'),now+1000),
+      store.recordAskCooldown(catalog,limited('10'),now),
+    ]);
+    // Simulate a shopping request completing from a snapshot taken before the 429.
+    assert.equal(state.cooldowns[resource],undefined);
+  });
+  const child=execFileSync(process.execPath,['--import','tsx',fileURLToPath(new URL('./helpers/cooldown-child.ts',import.meta.url))],{
+    input:JSON.stringify({stateRoot:store.root,binding,master:secretKey.toString('base64url'),sessionRef:f.sessionRef,operation}),
+    encoding:'utf8',
+  });
+  const observed=JSON.parse(child);
+  assert.equal(observed.code,'rate_limited');
+  assert.equal(observed.signerCalls,0);
+  assert.equal(observed.networkCalls,0);
+  const current=await store.read();
+  assert.equal(current.cooldowns[resource]?.notBeforeMs,String(now+60000));
+  assert.deepEqual(current.cooldowns[catalog],{notBeforeMs:String(now+120000),generation:7});
+});
+
+test('Ask checks a concurrent 429 again after the last consent wait before sending',async t=>{
+  const {f,company,route,operation,transport}=await askFixture(t);
+  await assert.rejects(f.client.dispatchPap(f.sessionRef,operation,{
+    operationRef:operationRef(company,route),
+    assertConsent:async()=>{
+      const resource=resourceCooldownKey(company.companyId,route.resource);
+      await f.client.store.recordAskCooldown(resource,jsonResponse(operation.url,{},429,{'retry-after':'60'}),Date.now());
+    },
+  }),{code:'rate_limited'});
+  assert(!transport.calls.some(call=>call.url===operation.url));
+});
 
 test('revoking Ask in flight keeps the received 429 and blocks dispatch after reauthorization', async t=>{
   const {transport,idempotencyKey}=await askFixture(t);
