@@ -14,7 +14,7 @@ import { DelegationAttemptFailure, newDelegation, thumbprint, verifyCompact } fr
 import { findOperation, isOrderPdfRoute, matchesOperationSession, operationRef, retiredAnonymousAsk } from './product-operations.js';
 import { POPPY_APPROVAL, approvalHeader, isOperationsRoute, type OperationChallenge } from './operations-approval.js';
 import { SafeHttpsTransport } from './network.js';
-import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, Operation, PapState, Session, Subject } from './types.js';
+import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, KeyScope, Operation, PapState, Session, Subject } from './types.js';
 import { httpsUrl, htu, id, isPapLoopbackRedirect, jwtParts, matchedRoute, matchesNegotiatedSession, parseJson, scopeFor, sha256 } from './util.js';
 
 function secureEqual(a: unknown, b: string): boolean {
@@ -29,7 +29,7 @@ export interface PapDispatchControl {
   operationRef?: string;
   orderPdf?: boolean;
   assertAllowed?: (state: PapState) => void;
-  /** Revalidate the consumed exact-operation permit immediately before physical dispatch. */
+  /** Repeatable check of the consumed permit. Never request or consume another approval here. */
   assertConsent?: () => Promise<void>;
   /** Constructed from a checked server challenge inside the Host approval path. */
   operationsApproval?: OperationChallenge;
@@ -362,17 +362,36 @@ export class PapClient {
       };
       const lease = await this.lease(subject, 'pap_session', route.resource, url);
       const delegation = await this.delegation(subject, lease, false, allowed);
-      const signForResource = async (sign: (current: PapState) => Promise<string>) => {
+      const assertResource = (current: PapState) => {
+        allowed(current);
+        if (control.operationsApproval) requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
+        const currentSession = this.session(current, sessionRef);
+        requirePap(this.company(current, subject.companyRef).generation === company.generation &&
+          currentSession.generation === session.generation &&
+          current.delegations[subject.ref]?.generation === delegation.generation, 'state_conflict');
+        if (grant) {
+          this.assertAccountEpoch(current, subject, grant.accountSlot, grant.accountEpoch);
+          const live = current.grants[grant.ref];
+          requirePap(live?.generation === grant.generation && live.status === 'active', 'state_conflict');
+        }
+      };
+      const signForResource = async (signer: PapSigningLease, key: KeyRef, scope: KeyScope,
+                                     sign: (current: PapState) => Promise<string>) => {
+        // A different route can share a resource but need a fresh Host key reference.
+        // Restoration must finish before the last cooldown and permission checks.
+        await signer.prepareResourceKey?.(scope, key);
         let signing!: Promise<string>;
-        await this.store.transaction((current, refresh) => refresh(() => {
-          allowed(current);
+        await this.store.resourceTransaction(admit => admit(current => {
+          assertResource(current);
           signing = sign(current);
           // Never hold either lock while waiting on the signer.
           void signing.catch(() => {});
         }));
         return signing;
       };
-      const sessionJwt = await signForResource(() => lease.signPapSessionRequest({ key: delegation.key, scope: scopeFor(subject), delegation: delegation.compact, clientId: subject.binding.clientId, sid: session.sid, sub: subject.userId, agentId: subject.agentId, httpMethod: method, httpUri: url, accessToken: grant?.accessToken }));
+      const sessionScope = scopeFor(subject);
+      const sessionJwt = await signForResource(lease, delegation.key, sessionScope,
+        () => lease.signPapSessionRequest({ key: delegation.key, scope: sessionScope, delegation: delegation.compact, clientId: subject.binding.clientId, sid: session.sid, sub: subject.userId, agentId: subject.agentId, httpMethod: method, httpUri: url, accessToken: grant?.accessToken }));
       this.checkSessionJwt(sessionJwt, delegation, subject, session, method, url, grant?.accessToken);
       const sentHeaders: Record<string, string> = { ...headers, 'poppy-session': sessionJwt, 'poppy-version': session.protocolVersion };
       if (control.operationsApproval) sentHeaders[POPPY_APPROVAL] = approvalHeader(control.operationsApproval);
@@ -391,8 +410,9 @@ export class PapClient {
           requirePap(grant.dpopKey, 'credential_unavailable');
           dpopLease = await this.lease(subject, 'pap_account', grant.resource, url, grant.scope);
           try {
-            sentHeaders.dpop = await signForResource(current => dpopLease!.signDpopProof({
-              key: grant.dpopKey!, scope: scopeFor(subject, grant.accountSlot), httpMethod: method, httpUri: url,
+            const accountScope = scopeFor(subject, grant.accountSlot);
+            sentHeaders.dpop = await signForResource(dpopLease, grant.dpopKey, accountScope, current => dpopLease!.signDpopProof({
+              key: grant.dpopKey!, scope: accountScope, httpMethod: method, httpUri: url,
               accessToken: grant.accessToken, nonce: current.nonces[`resource:${new URL(url).origin}`],
             }));
           } catch (error) {
@@ -413,37 +433,39 @@ export class PapClient {
       try {
         // Same lock orders local disconnect/signout versus actual dispatch. No await between final CAS and HTTP start.
         let pending: Promise<HttpResponse> | undefined;
-        const immediate = await this.store.transaction(async (current, refreshCooldowns, prepareAsk) => {
-          const authorize = async () => {
-            requirePap(!controller.signal.aborted, 'disconnected');
-            await control.assertConsent?.();
-            try { await Promise.all([lease.assertActive(), dpopLease?.assertActive()]); }
-            catch { throw new PapError('permission_denied'); }
-          };
-          // Avoid resolving a destination after revocation. DNS and another
-          // process's 429 commit may both suspend us before the final check.
-          if (this.transport instanceof SafeHttpsTransport) await authorize();
-          if (control.operationsApproval) requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
-          allowed(current); requirePap(!controller.signal.aborted, 'disconnected');
-          const currentSession = this.session(current, sessionRef);
-          requirePap(this.company(current, subject.companyRef).generation === company.generation && currentSession.generation === session.generation && current.delegations[subject.ref]?.generation === delegation.generation, 'state_conflict');
-          if (grant) { this.assertAccountEpoch(current, subject, grant.accountSlot, grant.accountEpoch); requirePap(current.grants[grant.ref]?.generation === grant.generation && current.grants[grant.ref]?.status === 'active', 'state_conflict'); }
-          control.captureSecrets?.([sessionJwt, sentHeaders.dpop, sentHeaders.authorization, grant?.accessToken, grant?.refreshToken, subject.userId, subject.agentId, session.sid].filter((value): value is string => Boolean(value)), grant ? { accessToken: grant.accessToken, refreshToken: grant.refreshToken, accessExpiresInMs: grant.expiresAt === undefined ? undefined : Math.max(0, grant.expiresAt - this.clock()) } : undefined);
-          const attempted = () => {
+        const authorize = async () => {
+          requirePap(!controller.signal.aborted, 'disconnected');
+          // A lease can wait on native custody independently of the policy and
+          // one-time grant. Check both sides of that wait, including every retry.
+          await control.assertConsent?.();
+          try { await Promise.all([lease.assertActive(), dpopLease?.assertActive()]); }
+          catch { throw new PapError('permission_denied'); }
+          requirePap(!controller.signal.aborted, 'disconnected');
+          await control.assertConsent?.();
+        };
+        const assertDispatch = (current: PapState) => {
+          requirePap(!controller.signal.aborted, 'disconnected');
+          assertResource(current);
+        };
+        // This unlocked preflight can only reject. Revalidate the full local
+        // binding under the main lock after DNS and the last Host checks.
+        if (this.transport instanceof SafeHttpsTransport) {
+          await authorize();
+          assertDispatch(await this.store.askSnapshot());
+        }
+        const immediate = await this.store.resourceTransaction(async (admit, prepareAsk) => {
+          let dispatched!: PapState;
+          const dispatch = (start: () => void) => admit(current => {
+            assertDispatch(current);
+            control.captureSecrets?.([sessionJwt, sentHeaders.dpop, sentHeaders.authorization, grant?.accessToken, grant?.refreshToken, subject.userId, subject.agentId, session.sid].filter((value): value is string => Boolean(value)), grant ? { accessToken: grant.accessToken, refreshToken: grant.refreshToken, accessExpiresInMs: grant.expiresAt === undefined ? undefined : Math.max(0, grant.expiresAt - this.clock()) } : undefined);
+            dispatched = current;
             control.observeBusiness?.('attempted');
             businessAttempted = true;
-          };
-          // A concurrent Ask can update the resource deadline while DNS is pending,
-          // even though the main transaction still protects the current session.
-          const dispatch = (start: () => void) => refreshCooldowns(() => {
-            if (control.operationsApproval) requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
-            allowed(current); requirePap(!controller.signal.aborted, 'disconnected');
-            attempted();
             start();
           }, authorize);
           const request = { method, headers: sentHeaders, body: frozen.body, signal: controller.signal };
           if (publicAsk && this.transport instanceof SafeHttpsTransport) {
-            // Retain the cross-process fence through DNS and actual dispatch, not model inference.
+            // Release the main lock once HTTPS starts, before model inference.
             let started!: () => void;
             const barrier = new Promise<void>(resolve => { started = resolve; });
             const record = prepareAsk(cooldownKey);
@@ -474,16 +496,16 @@ export class PapClient {
             response = await sent;
           }
           control.observeBusiness?.('response',response.status);
-          if (response.status === 429) recordCooldown(current, cooldownKey, response, this.clock());
+          if (response.status === 429) recordCooldown(dispatched, cooldownKey, response, this.clock());
           return response;
         });
         if (pending) {
           const answer = await pending;
-          const validateDelivery = async (current: PapState) => {
+          await lease.assertActive();
+          const validateDelivery = (current: PapState) => {
             // A parallel 429 gates new dispatches, not a response already in flight.
             assertActive(current);
             requirePap(!controller.signal.aborted, 'disconnected');
-            await lease.assertActive();
             const live = this.session(current, sessionRef);
             // Rediscovery advances generation even when the signed destination and metadata are identical.
             const latest = this.company(current, subject.companyRef);
@@ -496,7 +518,7 @@ export class PapClient {
           };
           if (answer.status === 429) {
             const current = await this.store.askSnapshot();
-            await validateDelivery(current);
+            validateDelivery(current);
             throw cooldownError(current, cooldownKey, this.clock());
           }
           response = await this.store.transaction(validateDelivery);

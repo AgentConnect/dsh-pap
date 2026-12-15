@@ -54,15 +54,23 @@ export class ProtocolIdentityHost implements PapIdentityHost {
       const cacheKey = JSON.stringify(scope); let ref = scopes.get(cacheKey);
       if (!ref) { ref = raw.bindPapScope({ userId: scope.user_id, accountSlot: scope.account_slot }); scopes.set(cacheKey, ref); } return ref;
     };
+    const keyId = (scope: KeyScope, key: Pick<KeyRef, 'handle' | 'generation'>) => JSON.stringify([scope, key.handle, key.generation]);
+    const cached = (scope: KeyScope, key: KeyRef) => {
+      const ref = keys.get(keyId(scope, key));
+      if (ref) requirePap(ref.thumbprint === key.thumbprint && ref.purpose === key.purpose &&
+        ref.generation === key.generation, 'credential_unavailable');
+      return ref;
+    };
     const restored = async (scope: KeyScope, key: KeyRef): Promise<ProtocolKeyReference> => {
-      const cacheKey = JSON.stringify([scope, key.handle, key.generation]);
-      let ref = keys.get(cacheKey);
-      if (!ref) { ref = await raw.restorePapKey(scopeRef(scope), { handle: key.handle, generation: key.generation, purpose: key.purpose }); keys.set(cacheKey, ref); }
-      requirePap(ref.thumbprint === key.thumbprint && ref.purpose === key.purpose && ref.generation === key.generation, 'credential_unavailable'); return ref;
+      const ref = cached(scope, key);
+      if (ref) return ref;
+      const restored = await raw.restorePapKey(scopeRef(scope), { handle: key.handle, generation: key.generation, purpose: key.purpose });
+      keys.set(keyId(scope, key), restored);
+      return cached(scope, key)!;
     };
     const create = async (scope: KeyScope, operationId: string, purpose: 'pap_session' | 'pap_dpop'): Promise<KeyRef> => {
       const key = await (purpose === 'pap_session' ? raw.createDelegatedKey(scopeRef(scope), operationId) : raw.createDpopKey(scopeRef(scope), operationId));
-      keys.set(JSON.stringify([scope, key.handle, key.generation]), key); return serializable(key);
+      keys.set(keyId(scope, key), key); return serializable(key);
     };
     const lease: PapSigningLease = {
       targetRef: raw.targetRef,
@@ -71,8 +79,17 @@ export class ProtocolIdentityHost implements PapIdentityHost {
       createDelegatedKey: (scope, operationId) => create(scope, operationId, 'pap_session'),
       createDpopKey: (scope, operationId) => create(scope, operationId, 'pap_dpop'),
       issuePapDelegation: async (key, scope, ttlSeconds) => raw.issuePapDelegation(scopeRef(scope), { keyRef: (await restored(scope, key)).keyRef, ttlSeconds }),
-      signPapSessionRequest: async input => { const { key, scope, ...request } = input; return raw.signPapSessionRequest(scopeRef(scope), { ...request, keyRef: (await restored(scope, key)).keyRef }); },
-      signDpopProof: async input => { const { key, scope, ...request } = input; return raw.signDpopProof(scopeRef(scope), { ...request, keyRef: (await restored(scope, key)).keyRef }); },
+      prepareResourceKey: async (scope, key) => { await restored(scope, key); },
+      // Resource admission preloads the reference. Do not yield between that
+      // admission and the Host call. Non-resource callers can still restore here.
+      signPapSessionRequest: async ({ key, scope, ...request }) => {
+        const ref = cached(scope, key) ?? await restored(scope, key);
+        return raw.signPapSessionRequest(scopeRef(scope), { ...request, keyRef: ref.keyRef });
+      },
+      signDpopProof: async ({ key, scope, ...request }) => {
+        const ref = cached(scope, key) ?? await restored(scope, key);
+        return raw.signDpopProof(scopeRef(scope), { ...request, keyRef: ref.keyRef });
+      },
       signOAuthClientAssertion: () => raw.signOAuthClientAssertion(raw.targetRef),
       retireTemporaryKey: async (key, scope) => raw.retireTemporaryKey(scopeRef(scope), (await restored(scope, key)).keyRef),
     };

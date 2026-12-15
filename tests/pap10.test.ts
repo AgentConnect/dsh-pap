@@ -86,8 +86,8 @@ for(const change of ['same discovery','new metadata','parallel cooldown'] as con
     const held=new Promise<void>(resolve=>{finish=resolve;});
     const safe=new SafeHttpsTransport();
     Object.assign(safe,{request:transport.request.bind(transport),
-      async requestAsk(url:string,options:{headers:Record<string,string>},dispatched:()=>void){
-        dispatched();
+      async requestAsk(url:string,options:{headers:Record<string,string>},dispatched:()=>void,gate:(start:()=>void)=>Promise<void>){
+        await gate(dispatched);
         if(options.headers['idempotency-key']!==idempotencyKey)
           return {...jsonResponse(url,{},429),headers:{'retry-after':'60'}};
         dispatch();
@@ -135,8 +135,10 @@ async function connectAskSdk(t:test.TestContext,transport:HttpTransport,idempote
   return {f,sdk,value,request,operationRef,sessionRef};
 }
 
-for (const change of ['policy', 'lease', 'once grant', 'abort', 'unchanged'] as const) {
-  test('HTTPS rechecks '+change+' after DNS and a competing cooldown commit', {timeout:15000}, async t=>{
+for (const wait of ['cooldown lock', 'state lock', 'signing lease'] as const)
+for (const change of ['policy', 'lease', 'once grant', 'abort', 'disable Ask', 'disable cart', 'unchanged'] as const) {
+  if(change.startsWith('disable')&&wait!=='signing lease')continue;
+  test('HTTPS rechecks '+change+' after DNS while waiting on the '+wait, {timeout:15000}, async t=>{
     const {transport,idempotencyKey}=await askFixture(t);
     const root=await mkdtemp(join(tmpdir(),'pap-dispatch-'));
     t.after(()=>rm(root,{recursive:true,force:true}));
@@ -157,17 +159,25 @@ for (const change of ['policy', 'lease', 'once grant', 'abort', 'unchanged'] as 
     assert(address && typeof address!=='string');
     const controller=new AbortController();
     let released:Promise<void>|undefined;
+    let resolved=false;
+    const revoke=async()=>{
+      if(change==='policy') f.policy.set('read','deny');
+      if(change==='lease') f.host.active=false;
+      if(change==='once grant') f.consent.revoke();
+      if(change==='abort') controller.abort();
+      if(change==='disable Ask'||change==='disable cart'){
+        // A separate owner action must complete while the Host is suspended.
+        const operationRef=change==='disable Ask'?request.operationRef:cart.operationRef;
+        value(await f.manager.manage({action:'operation/disable',operationRef}));
+      }
+    };
     const safe=new SafeHttpsTransport({ca,privateOrigins:[origin],portOverrides:{[origin]:address.port},
       lookup:async()=>{
-        // Model another process committing a 429. Let DNS finish before revocation.
-        const unlock=await lockfile.lock(cooldowns,{realpath:false});
-        released=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
-          if(change==='policy') f.policy.set('read','deny');
-          if(change==='lease') f.host.active=false;
-          if(change==='once grant') f.consent.revoke();
-          if(change==='abort') controller.abort();
-          await unlock();
-        });
+        resolved=true;
+        if(wait==='signing lease') return [{address:'127.0.0.1',family:4}];
+        // Force the first post-DNS authorization to contend for a lock.
+        const unlock=wait==='state lock'?await lockfile.lock(join(f.root,dir!)):await lockfile.lock(cooldowns,{realpath:false});
+        released=new Promise<void>(resolve=>setImmediate(resolve)).then(revoke).finally(unlock);
         return [{address:'127.0.0.1',family:4}];
       }});
     const send=safe.request.bind(safe);
@@ -176,8 +186,23 @@ for (const change of ['policy', 'lease', 'once grant', 'abort', 'unchanged'] as 
     const dir=(await readdir(f.root)).find(name=>name.startsWith('identity-'));
     assert(dir);
     const cooldowns=join(f.root,dir,'pap-ask-cooldowns.enc');
+    if(wait==='signing lease'){
+      const acquire=f.host.acquire.bind(f.host);
+      f.host.acquire=async(...args)=>{
+        const lease=await acquire(...args);
+        return {...lease,async assertActive(){
+          // Identity may still be reading publication and native key status
+          // when the owner changes the independent policy or one-time permit.
+          if(resolved&&!released){
+            released=new Promise<void>(resolve=>setImmediate(resolve)).then(revoke);
+            await released;
+          }
+          await lease.assertActive();
+        }};
+      };
+    }
     const cart=value(await sdk.operations()).find((op:any)=>op.method==='POST'&&op.path==='/api/cart');
-    const write=change==='once grant'||change==='unchanged';
+    const write=change==='once grant'||change==='disable cart'||change==='unchanged';
     if(write) f.consent.approve();
     const progress:string[]=[];
     const result=await sdk.request(write?{operationRef:cart.operationRef,idempotencyKey,body:{sku:'shirt'}}:request,
@@ -197,7 +222,87 @@ for (const change of ['policy', 'lease', 'once grant', 'abort', 'unchanged'] as 
     assert(!result.ok);
     assert.equal(result.error.businessRequest,'not_sent');
     assert.equal(result.error.code,({policy:'protocol_policy_changed',lease:'permission_denied',
-      'once grant':'grant_inactive',abort:'disconnected'})[change]);
+      'once grant':'grant_inactive',abort:'disconnected','disable Ask':'permission_denied','disable cart':'permission_denied'})[change]);
+  });
+}
+
+for(const proof of ['pap_session','pap_dpop'] as const) for(const shared of [true,false]){
+  test(`Ask 429 during ${proof} key restoration, shared resource=${shared}`,{timeout:15000},async t=>{
+    const {transport,idempotencyKey}=await askFixture(t,shared);
+    if(proof==='pap_dpop'){
+      transport.mode='account';
+      const previous=transport.override!;
+      transport.override=(url,options)=>url.endsWith('/.well-known/oauth-authorization-server')
+        ?jsonResponse(url,{issuer:transport.issuer,protected_resources:[origin,origin+'/common/v1'],
+          token_endpoint:transport.issuer+'/token',authorization_endpoint:transport.issuer+'/authorize',
+          grant_types_supported:['authorization_code','refresh_token'],token_endpoint_auth_methods_supported:['private_key_jwt'],
+          revocation_endpoint:transport.issuer+'/revoke',code_challenge_methods_supported:['S256'],
+          dpop_signing_alg_values_supported:['ES256'],scopes_supported:['orders:read']})
+        :previous(url,options);
+    }
+    let dispatch!:()=>void,finish!:()=>void,limited!:()=>void;
+    const started=new Promise<void>(resolve=>{dispatch=resolve;});
+    const held=new Promise<void>(resolve=>{finish=resolve;});
+    const recorded=new Promise<void>(resolve=>{limited=resolve;});
+    const safe=new SafeHttpsTransport();
+    safe.request=async(url,options,gate)=>{
+      if(!gate)return transport.request(url,options);
+      let sent!:ReturnType<typeof transport.request>;
+      await gate(()=>{sent=transport.request(url,options);});
+      return sent;
+    };
+    safe.requestAsk=async(url,_options,dispatched,gate)=>{
+      await gate!(dispatched);
+      dispatch();
+      await held;
+      return jsonResponse(url,{},429,{'retry-after':'60'});
+    };
+    const {f,sdk,value,request,sessionRef}=await connectAskSdk(t,safe,idempotencyKey);
+    const operations=value(await sdk.operations());
+    const route=operations.find((op:any)=>proof==='pap_session'
+      ? op.operationId==='search_catalog':op.method==='GET'&&op.path==='/api/cart');
+    if(proof==='pap_dpop'){
+      const scopes=['orders:read'];
+      const auth=value(await f.manager.manage({action:'account/sign-in',sessionRef,operationRef:route.operationRef,scopes}));
+      f.setResponse({state:new URL(auth.authorizationUrl).searchParams.get('state')!,iss:transport.issuer,code:'fixture-code'});
+      value(await f.manager.manage({action:'account/collect',transactionRef:auth.transactionRef}));
+      const account=value(await f.manager.manage({action:'session/connect',companyRef:route.companyRef,accountSlot:auth.accountSlot}));
+      value(await f.manager.manage({action:'operation/enable',operationRef:route.operationRef,sessionRef:account.sessionRef,scopes}));
+      f.consent.approve();
+    }
+    const register=f.protocol.registerValidatedTarget.bind(f.protocol);
+    let restores=0;
+    f.protocol.registerValidatedTarget=async input=>{
+      const raw=await register(input);
+      const restore=raw.restorePapKey;
+      raw.restorePapKey=async(ref,key)=>{
+        if(key.purpose===proof){
+          restores++;
+          finish();
+          await recorded;
+        }
+        return restore(ref,key);
+      };
+      return raw;
+    };
+    const first=sdk.request(request,undefined,phase=>{if(phase==='response') limited();});
+    await Promise.race([started,first]);
+    const signatures=()=>proof==='pap_session'?f.host.sessionCount:f.host.dpopCount;
+    const before=signatures();
+    const next=await sdk.request({operationRef:route.operationRef,...(proof==='pap_session'?{body:{query:'cup'}}:{})});
+    finish();
+    const limit=await first;
+    assert(!limit.ok && limit.error.httpStatus===429);
+    assert.equal(restores,1);
+    assert.equal(signatures()-before,shared?0:1);
+    const calls=transport.calls.filter(c=>c.url===origin+route.path);
+    assert.equal(calls.length,shared?0:1);
+    if(shared) assert(!next.ok && next.error.code==='rate_limited'&&next.error.businessRequest==='not_sent');
+    else {
+      assert(next.ok);
+      assert(calls[0]?.options?.headers?.['poppy-session']);
+      if(proof==='pap_dpop') assert(calls[0]?.options?.headers?.dpop);
+    }
   });
 }
 
@@ -250,8 +355,7 @@ for(const body of ['stalled','interrupted','busy store','pending DNS','response 
       }});
     // Keep discovery local and drive signed business requests through HTTPS.
     const send=safe.request.bind(safe);
-    Object.assign(safe,{request:(url:string,options:Parameters<typeof send>[1])=>
-      url.endsWith('/catalog/search')?send(url,options):transport.request(url,options)});
+    safe.request=(url,options,gate)=>url.endsWith('/catalog/search')?send(url,options,gate):transport.request(url,options);
     const {sdk,request,value}=await connectAskSdk(t,safe,idempotencyKey);
     const catalog=value(await sdk.operations()).find((op:any)=>op.operationId==='search_catalog');
     if(body==='response headers'){
@@ -352,7 +456,8 @@ for (const shared of [true, false]) for (const phase of ['signing', 'HTTPS'] as 
     if (phase==='signing') await slowKey();
     // Pause the final Host check after DNS. The 429 writer must publish
     // before the check returns, even while the secret provider is stalled.
-    const assertConsent=async()=>{if(lookups===2) await slowKey();};
+    let triggered=false;
+    const assertConsent=async()=>{if(lookups===2&&!triggered){triggered=true;await slowKey();}};
     const events:string[]=[];
     const next={...operation,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'};
     try {
@@ -401,7 +506,7 @@ for (const shared of [true,false]) for (const failure of ['none','before signing
     if (!late) receiveLimit();
     try {
       const request=reader.dispatchPap(f.sessionRef,{url:catalog.template,method:catalog.method,body:'{"query":"socks"}'},
-        late ? {assertConsent:async()=>receiveLimit()} : {});
+        late ? {assertConsent:async()=>{if(!pending) receiveLimit();}} : {});
       if (shared) await assert.rejects(request,{code:'rate_limited'});
       else assert.equal((await request).status,200);
       assert(pending);
@@ -469,10 +574,11 @@ test('Ask checks a concurrent 429 again after the last consent wait before sendi
   const resource=resourceCooldownKey(company.companyId,route.resource);
   let record!:(response:ReturnType<typeof jsonResponse>,at:number)=>Promise<void>;
   await f.client.store.transaction((_state,_refresh,prepareAsk)=>{record=prepareAsk(resource);});
+  let pending:Promise<void>|undefined;
   await assert.rejects(f.client.dispatchPap(f.sessionRef,operation,{
     operationRef:operationRef(company,route),
     assertConsent:async()=>{
-      await record(jsonResponse(operation.url,{},429,{'retry-after':'60'}),Date.now());
+      await (pending??=record(jsonResponse(operation.url,{},429,{'retry-after':'60'}),Date.now()));
     },
   }),{code:'rate_limited'});
   assert(!transport.calls.some(call=>call.url===operation.url));
@@ -483,8 +589,8 @@ test('revoking Ask in flight keeps the received 429 and blocks dispatch after re
   const safe=new SafeHttpsTransport();
   let sends=0;
   Object.assign(safe,{request:transport.request.bind(transport),
-    async requestAsk(url:string,_options:unknown,dispatched:()=>void){
-      dispatched();
+    async requestAsk(url:string,_options:unknown,dispatched:()=>void,gate:(start:()=>void)=>Promise<void>){
+      await gate(dispatched);
       sends++;
       if(sends===1) {
         value(await f.manager.manage({action:'operation/disable',operationRef}));
@@ -530,8 +636,8 @@ test('UCP Ask negotiates Common REST independently and signs only the discovered
   const held=new Promise<void>(resolve=>{finish=resolve;});
   const safe=new SafeHttpsTransport();
   Object.assign(safe,{request:transport.request.bind(transport),
-    async requestAsk(url:string,_options:unknown,dispatched:()=>void){
-      dispatched();
+    async requestAsk(url:string,_options:unknown,dispatched:()=>void,gate:(start:()=>void)=>Promise<void>){
+      await gate(dispatched);
       dispatch();
       await held;
       return jsonResponse(url,{answer:{plain:'late'}});

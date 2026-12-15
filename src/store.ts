@@ -16,7 +16,7 @@ const lockOptions = { stale: 30000, update: 5000, retries: { retries: 80, minTim
 
 type RecordAsk = (response: HttpResponse, receivedAt: number) => Promise<void>;
 type PrepareAsk = (resource: string) => RecordAsk;
-type RefreshCooldowns = (dispatch?: () => void, authorize?: () => Promise<void>) => Promise<void>;
+type AdmitResource = (start: (current: PapState) => void, authorize?: () => Promise<void>) => Promise<void>;
 type FileKind = 'state' | 'ask-cooldowns' | 'ask-pending';
 
 /** Encrypted, cross-process serialized transactions. The master key stays in Host secret storage. */
@@ -188,7 +188,52 @@ export class PapStore {
       } finally { await release(); }
     } finally { key.fill(0); }
   }
-  async transaction<T>(fn: (state: PapState, refreshCooldowns: RefreshCooldowns, prepareAsk: PrepareAsk) => T | Promise<T>): Promise<T> {
+  // Host checks and DNS may suspend. Take both locks only when the caller is
+  // ready to start a proof or hand a request to HTTPS, then read the live state.
+  async resourceTransaction<T>(run: (admit: AdmitResource, prepareAsk: PrepareAsk) => Promise<T>): Promise<T> {
+    const key = await this.key(true);
+    let release: (() => void) | undefined;
+    let current: PapState | undefined;
+    const admit: AdmitResource = async (start, authorize) => {
+      const { retries, minTimeout, maxTimeout } = lockOptions.retries;
+      for (let attempt = 0; ; attempt++) {
+        if (authorize) await authorize();
+        requirePap(!release, 'state_conflict');
+        let unlock: () => void;
+        try {
+          release = lockfile.lockSync(this.root, { ...lockOptions, realpath: true, retries: 0 });
+          unlock = lockfile.lockSync(this.askPath, { ...lockOptions, realpath: false, retries: 0 });
+        } catch (error) {
+          release?.(); release = undefined;
+          if ((error as NodeJS.ErrnoException).code !== 'ELOCKED' || attempt >= retries) throw error;
+          await delay(Math.min(maxTimeout, minTimeout * 2 ** attempt));
+          continue; // Neither lock is held. Discard the previous authorization.
+        }
+        try {
+          let bytes: Buffer;
+          try { bytes = readFileSync(this.path); } catch { throw new PapError('state_corrupt'); }
+          current = this.decodeState(bytes, key);
+          let committed: Buffer | undefined;
+          try { committed = readFileSync(this.askPath); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new PapError('state_corrupt');
+          }
+          if (committed) this.merge(current, this.decrypt(committed, key, 'ask-cooldowns'));
+          this.mergePending(current, key);
+          start(current);
+          return;
+        } finally { unlock(); }
+      }
+    };
+    try {
+      const result = await run(admit, resource => this.prepareAsk(key, resource));
+      requirePap(current, 'state_conflict');
+      current.generation++;
+      await this.save('state', key, current);
+      return result;
+    } finally { key.fill(0); release?.(); }
+  }
+  async transaction<T>(fn: (state: PapState, refreshCooldowns: () => Promise<void>, prepareAsk: PrepareAsk) => T | Promise<T>): Promise<T> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const release = await lockfile.lock(this.root, { ...lockOptions, realpath: true });
     let key: Buffer | undefined;
@@ -196,35 +241,7 @@ export class PapStore {
       const bytes = await this.bytes(this.path);
       key = await this.key(bytes !== undefined);
       const state = bytes ? this.decodeState(bytes, key) : empty();
-      const refreshCooldowns: RefreshCooldowns = async (dispatch, authorize) => {
-        if (!dispatch) return this.mergeAskCooldowns(state, key!);
-        // Host checks may wait on a concurrent 429 commit. Never hold its lock
-        // during authorization, and discard the check if the lock is busy.
-        const { retries, minTimeout, maxTimeout } = lockOptions.retries;
-        for (let attempt = 0; ; attempt++) {
-          if (authorize) await authorize();
-          let unlock: () => void;
-          try {
-            unlock = lockfile.lockSync(this.askPath, { ...lockOptions, realpath: false, retries: 0 });
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ELOCKED' || attempt >= retries) throw error;
-            await delay(Math.min(maxTimeout, minTimeout * 2 ** attempt));
-            continue;
-          }
-          try {
-            // No await from final authorization through the pending scan and handoff.
-            let committed: Buffer | undefined;
-            try { committed = readFileSync(this.askPath); }
-            catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new PapError('state_corrupt');
-            }
-            if (committed) this.merge(state, this.decrypt(committed, key!, 'ask-cooldowns'));
-            this.mergePending(state, key!);
-            dispatch();
-            return;
-          } finally { unlock(); }
-        }
-      };
+      const refreshCooldowns = () => this.mergeAskCooldowns(state, key!);
       await refreshCooldowns();
       const result = await fn(state, refreshCooldowns, resource => this.prepareAsk(key!, resource));
       state.generation++;

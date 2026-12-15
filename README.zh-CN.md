@@ -235,7 +235,7 @@ npm run test:native-account-component -- /absolute/C/test/helpers/native-protoco
 
 资源冷却按当前本地身份/owner Store 内的 Company+resource 隔离，OAuth endpoint 冷却按 Company+精确 AS issuer 隔离，二者即使同 origin 也不共用窗口。Retry-After 支持 delta-seconds 和 HTTP-date；绝对截止时间以精确整数字符串保存在加密状态中，不截短到 300 秒。缺失/非法值使用本地一秒 fence，不伪造远端 TTL。较短窗口可等待，较长窗口返回 `PapError.retryAfterSeconds` 并保持 fence；超大整数用十进制字符串返回。Host engine 的 `inlineCooldownWaitMs` 为 0–5000ms，默认1500ms，只约束本次愿意等待多久，不缩短服务器窗口。
 
-close、断开和账户退出可取消等待；这些动作不清除共享 fence。等待后重新检查当前 scope、账户 epoch、连接、generation 和 C lease。内置 HTTPS 传输在域名解析完成后复核主机策略、单次许可和 Session、DPoP 签名租约。若冷却锁被占用，等待后重新复核。取得锁后同步检查已提交和待提交的 429 记录、取消信号及本地状态，确认仍可发送才启动 HTTP。
+close、断开和账户退出可取消等待；这些动作不清除共享 fence。等待后重新检查当前 scope、账户 epoch、连接、generation 和 C lease。协议适配器先恢复 Host 密钥引用，再检查是否允许发起 Session 或 DPoP 签名。派发资源请求时，PAP 在验证签名租约前后分别复核主机策略和单次许可。内置 HTTPS 传输在域名解析后重复检查。若状态锁或冷却锁被占用，PAP 会释放已取得的锁，等待后重新核验授权。取得两把锁后，同步检查最新状态、已提交和待提交的 429 记录及取消信号，然后启动 HTTP。Host 各项检查独立且异步，某项权限最后一次检查结束后发生的撤销，无法保证阻止本次发送。
 
 401/403 优先解析标准 Bearer/DPoP WWW-Authenticate，支持多 challenge、quoted comma/escape，重复或歧义参数拒绝。`PapError.authHint` 只可能包含固定 scheme、当前 Company 已广告的合法 scope 和当前 resource 的精确标准 PRM URL；realm、error_description、任意 URL/query 或远端秘密不会进入提示/日志。提示不触发 metadata fetch、resource 切换、Token 请求或扩权。非标准 Session/旧登录错误不能通过 OAuth challenge 触发新 sid 或副作用重放。
 
