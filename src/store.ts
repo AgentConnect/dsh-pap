@@ -9,14 +9,22 @@ import { recordCooldown } from './cooldown.js';
 import type { HttpResponse, PapState } from './types.js';
 import { PapError, requirePap } from './errors.js';
 import { syncDirectory } from './file-secrets.js';
+import { waitForGuard } from './util.js';
 import { ensureCredentialVault } from './credential-history.js';
 const empty = (): PapState => ({ schemaVersion: 1, generation: 0, companies: {}, subjects: {}, sessions: {}, delegations: {}, grants: {}, transactions: {}, nonces: {}, cooldowns: {}, retirements: {}, accountSlots: {}, delegationAttempts: {},credentialVault:{version:1,completeness:'complete',entries:{},blocked:false} });
 
 const lockOptions = { stale: 30000, update: 5000, retries: { retries: 80, minTimeout: 10, maxTimeout: 100 } };
 
+async function waitForLockRetry(failure: unknown, attempt: number, signal: AbortSignal) {
+  const { retries, minTimeout, maxTimeout } = lockOptions.retries;
+  if ((failure as NodeJS.ErrnoException).code !== 'ELOCKED' || attempt >= retries) throw failure;
+  try { await delay(Math.min(maxTimeout, minTimeout * 2 ** attempt), undefined, { signal }); }
+  catch (error) { signal.throwIfAborted(); throw error; }
+}
+
 type RecordAsk = (response: HttpResponse, receivedAt: number) => Promise<void>;
 type PrepareAsk = (resource: string) => RecordAsk;
-type AdmitResource = (start: (current: PapState) => void, authorize?: () => Promise<void>) => Promise<void>;
+type AdmitResource = (start: (current: PapState) => void, authorize: (signal: AbortSignal) => Promise<void>, signal?: AbortSignal) => Promise<void>;
 type FileKind = 'state' | 'ask-cooldowns' | 'ask-pending';
 
 /** Encrypted, cross-process serialized transactions. The master key stays in Host secret storage. */
@@ -29,13 +37,14 @@ export class PapStore {
     this.askPath = join(root, 'pap-ask-cooldowns.enc');
     this.pendingPath = join(root, 'pap-ask-pending');
   }
-  private async key(existing: boolean): Promise<Buffer> {
+  private async key(existing: boolean, signal?: AbortSignal): Promise<Buffer> {
     try {
-      const material = existing ? await this.secrets.getEncryptionKey(`pap/${this.namespace}`) : await this.secrets.getOrCreateEncryptionKey(`pap/${this.namespace}`);
+      const read = () => existing ? this.secrets.getEncryptionKey(`pap/${this.namespace}`) : this.secrets.getOrCreateEncryptionKey(`pap/${this.namespace}`);
+      const material = await waitForGuard(signal, read);
       requirePap(material, 'credential_unavailable');
       const key = Buffer.from(material);
       requirePap(key.length === 32, 'credential_unavailable'); return key;
-    } catch { throw new PapError('credential_unavailable'); }
+    } catch { signal?.throwIfAborted(); throw new PapError('credential_unavailable'); }
   }
   private async bytes(path: string): Promise<Buffer | undefined> {
     try { return await readFile(path); }
@@ -190,14 +199,15 @@ export class PapStore {
   }
   // Host checks and DNS may suspend. Take both locks only when the caller is
   // ready to start a proof or hand a request to HTTPS, then read the live state.
-  async resourceTransaction<T>(run: (admit: AdmitResource, prepareAsk: PrepareAsk) => Promise<T>): Promise<T> {
-    const key = await this.key(true);
+  async resourceTransaction<T>(preflight: AbortSignal, run: (admit: AdmitResource, prepareAsk: PrepareAsk) => Promise<T>): Promise<T> {
+    const key = await this.key(true, preflight);
     let release: (() => void) | undefined;
     let current: PapState | undefined;
-    const admit: AdmitResource = async (start, authorize) => {
-      const { retries, minTimeout, maxTimeout } = lockOptions.retries;
+    const admit: AdmitResource = async (start, authorize, signal = preflight) => {
       for (let attempt = 0; ; attempt++) {
-        if (authorize) await authorize();
+        await authorize(signal);
+        // A late Host result cannot take a lock after its caller timed out.
+        signal.throwIfAborted();
         requirePap(!release, 'state_conflict');
         let unlock: () => void;
         try {
@@ -205,8 +215,7 @@ export class PapStore {
           unlock = lockfile.lockSync(this.askPath, { ...lockOptions, realpath: false, retries: 0 });
         } catch (error) {
           release?.(); release = undefined;
-          if ((error as NodeJS.ErrnoException).code !== 'ELOCKED' || attempt >= retries) throw error;
-          await delay(Math.min(maxTimeout, minTimeout * 2 ** attempt));
+          await waitForLockRetry(error, attempt, signal);
           continue; // Neither lock is held. Discard the previous authorization.
         }
         try {
@@ -226,6 +235,7 @@ export class PapStore {
       }
     };
     try {
+      preflight.throwIfAborted();
       const result = await run(admit, resource => this.prepareAsk(key, resource));
       requirePap(current, 'state_conflict');
       current.generation++;
@@ -233,13 +243,24 @@ export class PapStore {
       return result;
     } finally { key.fill(0); release?.(); }
   }
-  async transaction<T>(fn: (state: PapState, refreshCooldowns: () => Promise<void>, prepareAsk: PrepareAsk) => T | Promise<T>): Promise<T> {
+  private async lockState(signal?: AbortSignal) {
+    if (!signal) return lockfile.lock(this.root, { ...lockOptions, realpath: true });
+    // The lock library's internal backoff is not cancellable. Never leave a
+    // detached lock promise behind when a preflight ends during contention.
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      try { return await lockfile.lock(this.root, { ...lockOptions, realpath: true, retries: 0 }); }
+      catch (error) { await waitForLockRetry(error, attempt, signal); }
+    }
+  }
+  async transaction<T>(fn: (state: PapState, refreshCooldowns: () => Promise<void>, prepareAsk: PrepareAsk) => T | Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     await mkdir(this.root, { recursive: true, mode: 0o700 });
-    const release = await lockfile.lock(this.root, { ...lockOptions, realpath: true });
+    const release = await this.lockState(signal);
     let key: Buffer | undefined;
     try {
       const bytes = await this.bytes(this.path);
-      key = await this.key(bytes !== undefined);
+      key = await this.key(bytes !== undefined, signal);
       const state = bytes ? this.decodeState(bytes, key) : empty();
       const refreshCooldowns = () => this.mergeAskCooldowns(state, key!);
       await refreshCooldowns();
@@ -249,7 +270,7 @@ export class PapStore {
       return structuredClone(result);
     } finally { key?.fill(0); await release(); }
   }
-  async read(): Promise<PapState> { return this.transaction(state => state); }
+  async read(signal?: AbortSignal): Promise<PapState> { return this.transaction(state => state, signal); }
   async recover(): Promise<void> {
     await this.transaction(state => {
       for (const grant of Object.values(state.grants)) if (grant.status === 'refreshing') { grant.status = 'uncertain'; grant.generation++; }

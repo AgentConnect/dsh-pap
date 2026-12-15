@@ -7,6 +7,7 @@ import https from 'node:https';
 import lockfile from 'proper-lockfile';
 import type {ServerResponse} from 'node:http';
 import {tmpdir} from 'node:os';
+import {setTimeout as delay} from 'node:timers/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {resourceCooldownKey} from '../src/cooldown.js';
@@ -135,28 +136,192 @@ async function connectAskSdk(t:test.TestContext,transport:HttpTransport,idempote
   return {f,sdk,value,request,operationRef,sessionRef};
 }
 
+async function signedServer(t:test.TestContext, hold?:()=>boolean) {
+  const root=await mkdtemp(join(tmpdir(),'pap-dispatch-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',join(root,'key'),
+    '-out',join(root,'crt'),'-days','1','-subj','/CN=shop.example','-addext','subjectAltName=DNS:shop.example'],{stdio:'ignore'});
+  const ca=await readFile(join(root,'crt'));
+  const calls:string[]=[];
+  const server=https.createServer({key:await readFile(join(root,'key')),cert:ca},(req,res)=>{
+    req.resume();
+    assert(req.headers['poppy-session']);
+    calls.push(req.url!);
+    if(hold?.())return;
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end('{}');
+  });
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
+  const address=server.address();
+  assert(address && typeof address!=='string');
+  return {calls,ca,port:address.port};
+}
+
+for(const stage of ['create','renew'] as const)for(const end of ['cancel','timeout'] as const){
+  test('Ask delegation '+stage+' on '+end+' preserves custody and releases the store', {timeout:15000},async t=>{
+    const {f,operation,path,transport}=await askFixture(t);
+    const renew=stage==='renew';
+    if(renew){
+      await f.client.dispatchPap(f.sessionRef,operation);
+      await f.client.store.transaction(state=>{state.delegations[f.subjectRef]!.expiresAt=Date.now()+15000;});
+      transport.calls.length=0;
+    }
+    const safe=new SafeHttpsTransport({timeoutMs:end==='timeout'?500:5000});
+    safe.requestAsk=async(url,options,dispatched,gate)=>{
+      await gate!(dispatched);
+      return transport.request(url,options);
+    };
+    Object.assign(f.client,{transport:safe});
+    let enter!:()=>void,release!:()=>void;
+    const entered=new Promise<void>(resolve=>{enter=resolve;});
+    const held=new Promise<void>(resolve=>{release=resolve;});
+    const acquire=f.host.acquire.bind(f.host);
+    let armed=true;
+    f.host.acquire=async(...args)=>{
+      const lease=await acquire(...args);
+      return {...lease,async createDelegatedKey(...input){
+        const key=await lease.createDelegatedKey(...input);
+        if(armed&&!renew){armed=false;enter();await held;}
+        return key;
+      },async issuePapDelegation(...input){
+        const proof=await lease.issuePapDelegation(...input);
+        if(armed&&renew){armed=false;enter();await held;}
+        return proof;
+      }};
+    };
+    const controller=new AbortController();
+    const pending=f.client.dispatchPap(f.sessionRef,operation,{signal:controller.signal})
+      .then(()=> 'sent',error=>error.code);
+    try {
+      await Promise.race([entered,pending.then(()=>assert.fail('did not enter custody'))]);
+      if(end==='cancel')controller.abort();
+      assert.equal(await Promise.race([pending,delay(1800,'blocked',{ref:false})]),
+        end==='cancel'?'disconnected':'request_not_sent');
+      // Read from a second store while the original Host operation is still held.
+      const independent=new PapClient(f.options,transport);
+      const state=await independent.store.read();
+      assert.equal(state.delegationAttempts[f.subjectRef]!.status,renew?'failed':'reserved');
+      assert.equal(Object.keys(state.retirements).length,renew?1:0);
+      assert(!transport.calls.some(c=>c.url===path));
+      assert.equal((await independent.dispatchPap(f.sessionRef,operation)).status,200);
+    } finally { release();await pending; }
+    const after=await f.client.store.read();
+    assert.equal(after.delegationAttempts[f.subjectRef]!.sequence,renew?3:1);
+    assert.equal(Object.keys(after.retirements).length,0);
+    assert.equal(f.host.createCount,renew?3:1);
+    assert.equal(f.host.delegationCount,renew?3:1);
+    assert.equal(f.host.keys.size,1);
+    assert.equal(transport.calls.filter(c=>c.url===path).length,1);
+  });
+}
+
+for(const phase of ['before DNS','during DNS','after DNS','preflight lock','state lock','cooldown lock','after launch'] as const)
+for(const end of ['timeout','cancel'] as const){
+  test('HTTPS admission ends on '+end+' '+phase,{timeout:15000},async t=>{
+    const {transport,idempotencyKey}=await askFixture(t);
+    let enter!:()=>void,release!:()=>void;
+    const entered=new Promise<void>(resolve=>{enter=resolve;});
+    const held=new Promise<void>(resolve=>{release=resolve;});
+    let armed=true, resolved=false, unlock:(()=>Promise<void>)|undefined;
+    const launched=phase==='after launch';
+    const {calls,ca,port}=await signedServer(t,()=>{
+      if(!launched||!armed)return false;
+      armed=false; enter(); return true;
+    });
+    const safe=new SafeHttpsTransport({ca,timeoutMs:end==='timeout'?500:5000,maxConcurrent:1,
+      privateOrigins:[origin],portOverrides:{[origin]:port},lookup:async()=>{
+        resolved=true;
+        if(armed&&phase==='during DNS'){armed=false; enter(); await held;}
+        if(armed&&(phase==='state lock'||phase==='cooldown lock')){
+          armed=false;
+          unlock=phase==='state lock'?await lockfile.lock(state):await lockfile.lock(join(state,'pap-ask-cooldowns.enc'),{realpath:false});
+          enter();
+        }
+        return [{address:'127.0.0.1',family:4}];
+      }});
+    safe.request=(url,options)=>transport.request(url,options);
+    const {f,sdk,request}=await connectAskSdk(t,safe,idempotencyKey);
+    const dir=(await readdir(f.root)).find(name=>name.startsWith('identity-'));
+    assert(dir);
+    const state=join(f.root,dir);
+    const acquire=f.host.acquire.bind(f.host);
+    f.host.acquire=async(...args)=>{
+      const lease=await acquire(...args);
+      return {...lease,async assertActive(){
+        if(armed&&phase==='preflight lock'){
+          armed=false; unlock=await lockfile.lock(state); enter();
+        }
+        if(armed&&((phase==='before DNS'&&!resolved&&f.host.sessionCount>0)||(phase==='after DNS'&&resolved))){
+          armed=false; enter(); await held;
+        }
+        await lease.assertActive();
+      }};
+    };
+    const controller=new AbortController(), progress:string[]=[];
+    const pending=sdk.request(request,controller.signal,phase=>progress.push(phase));
+    try {
+      await Promise.race([entered,pending.then(()=>assert.fail('did not reach the intended stage'))]);
+      if(unlock) await delay(60); // At least one lock retry before cancellation.
+      if(end==='cancel') controller.abort();
+      const result=await Promise.race([pending,delay(1800,undefined,{ref:false})]);
+      assert(result&&!result.ok,'pending authorization must not keep the request alive');
+      assert.equal(result.error.businessRequest,launched?'unknown':'not_sent');
+      assert.equal(result.error.code,launched?'request_uncertain':end==='cancel'?'disconnected':'request_not_sent');
+      await unlock?.(); unlock=undefined;
+      // The original Host check is still suspended. A second call must be able
+      // to use the single HTTPS slot and both locks with a fresh key.
+      const second=await sdk.request({...request,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'});
+      assert(second.ok);
+    } finally {
+      await unlock?.(); release(); await pending;
+    }
+    await delay(120);
+    assert.deepEqual(progress,launched?['request']:[]);
+    assert.deepEqual(calls,Array(launched?2:1).fill('/common/v1/ask'));
+    assert((await sdk.operations()).ok);
+  });
+}
+
+for(const write of [true,false])test('check '+(write?'one-time consent':'read policy')+' after key restoration before signing',async t=>{
+  const {transport,idempotencyKey}=await askFixture(t);
+  const {f,sdk,request,value}=await connectAskSdk(t,transport,idempotencyKey);
+  value(await sdk.request(request));
+  const route=value(await sdk.operations()).find((op:any)=>write
+    ?op.method==='POST'&&op.path==='/api/cart':op.operationId==='search_catalog');
+  if(write) f.consent.approve();
+  const register=f.protocol.registerValidatedTarget.bind(f.protocol);
+  let restores=0;
+  f.protocol.registerValidatedTarget=async input=>{
+    const raw=await register(input);
+    const restore=raw.restorePapKey;
+    raw.restorePapKey=async(ref,key)=>{
+      const result=await restore(ref,key);
+      restores++;
+      if(write)f.consent.revoke();
+      else f.policy.set('read','deny');
+      return result;
+    };
+    return raw;
+  };
+  const before=f.host.sessionCount,progress:string[]=[];
+  const result=await sdk.request({operationRef:route.operationRef,...(write?{idempotencyKey,body:{sku:'shirt'}}:{body:{query:'cup'}})},
+    undefined,phase=>progress.push(phase));
+  assert.equal(restores,1);
+  assert(!result.ok);
+  assert.equal(result.error.code,write?'grant_inactive':'protocol_policy_changed');
+  assert.equal(result.error.businessRequest,'not_sent');
+  assert.deepEqual(progress,[]);
+  assert.equal(transport.calls.filter(c=>c.url===origin+route.path).length,0);
+  assert.equal(f.host.sessionCount,before);
+});
+
 for (const wait of ['cooldown lock', 'state lock', 'signing lease'] as const)
 for (const change of ['policy', 'lease', 'once grant', 'abort', 'disable Ask', 'disable cart', 'unchanged'] as const) {
   if(change.startsWith('disable')&&wait!=='signing lease')continue;
   test('HTTPS rechecks '+change+' after DNS while waiting on the '+wait, {timeout:15000}, async t=>{
     const {transport,idempotencyKey}=await askFixture(t);
-    const root=await mkdtemp(join(tmpdir(),'pap-dispatch-'));
-    t.after(()=>rm(root,{recursive:true,force:true}));
-    execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',join(root,'key'),
-      '-out',join(root,'crt'),'-days','1','-subj','/CN=shop.example','-addext','subjectAltName=DNS:shop.example'],{stdio:'ignore'});
-    const ca=await readFile(join(root,'crt'));
-    const calls:string[]=[];
-    const server=https.createServer({key:await readFile(join(root,'key')),cert:ca},(req,res)=>{
-      req.resume();
-      assert(req.headers['poppy-session']);
-      calls.push(req.url!);
-      res.writeHead(200,{'content-type':'application/json'});
-      res.end('{}');
-    });
-    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
-    t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
-    const address=server.address();
-    assert(address && typeof address!=='string');
+    const {calls,ca,port}=await signedServer(t);
     const controller=new AbortController();
     let released:Promise<void>|undefined;
     let resolved=false;
@@ -171,7 +336,7 @@ for (const change of ['policy', 'lease', 'once grant', 'abort', 'disable Ask', '
         value(await f.manager.manage({action:'operation/disable',operationRef}));
       }
     };
-    const safe=new SafeHttpsTransport({ca,privateOrigins:[origin],portOverrides:{[origin]:address.port},
+    const safe=new SafeHttpsTransport({ca,privateOrigins:[origin],portOverrides:{[origin]:port},
       lookup:async()=>{
         resolved=true;
         if(wait==='signing lease') return [{address:'127.0.0.1',family:4}];
@@ -506,7 +671,7 @@ for (const shared of [true,false]) for (const failure of ['none','before signing
     if (!late) receiveLimit();
     try {
       const request=reader.dispatchPap(f.sessionRef,{url:catalog.template,method:catalog.method,body:'{"query":"socks"}'},
-        late ? {assertConsent:async()=>{if(!pending) receiveLimit();}} : {});
+        late ? {assertConsent:async()=>{if(f.host.sessionCount&&!pending) receiveLimit();}} : {});
       if (shared) await assert.rejects(request,{code:'rate_limited'});
       else assert.equal((await request).status,200);
       assert(pending);
@@ -578,6 +743,7 @@ test('Ask checks a concurrent 429 again after the last consent wait before sendi
   await assert.rejects(f.client.dispatchPap(f.sessionRef,operation,{
     operationRef:operationRef(company,route),
     assertConsent:async()=>{
+      if(!f.host.sessionCount)return;
       await (pending??=record(jsonResponse(operation.url,{},429,{'retry-after':'60'}),Date.now()));
     },
   }),{code:'rate_limited'});
