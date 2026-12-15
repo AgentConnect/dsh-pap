@@ -423,6 +423,12 @@ export class PapClient {
         });
         if (pending) {
           const answer = await pending;
+          control.observeBusiness?.('response',answer.status);
+          // The original resource's cooldown must survive a rejected delivery transaction.
+          if (answer.status === 429) {
+            const receivedAt = this.clock();
+            await this.store.transaction(current => recordCooldown(current, cooldownKey, answer, receivedAt));
+          }
           response = await this.store.transaction(async current => {
             // A parallel 429 gates new dispatches, not a response already in flight.
             assertActive(current);
@@ -436,8 +442,6 @@ export class PapClient {
               latest.metadataDigest === company.metadataDigest && latest.protocolVersion === company.protocolVersion &&
               latest.routes.some(candidate => isUcpAsk(candidate) && operationRef(latest, candidate) === operationRef(company, route)) &&
               current.delegations[subject.ref]?.generation === delegation.generation, 'state_conflict');
-            if (answer.status === 429) recordCooldown(current, cooldownKey, answer, this.clock());
-            control.observeBusiness?.('response',answer.status);
             return answer;
           });
         } else {

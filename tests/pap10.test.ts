@@ -86,7 +86,10 @@ for(const change of ['same discovery','new metadata','parallel cooldown'] as con
         return jsonResponse(url,{answer:{plain:'Size up once.'}});
       }});
     Object.assign(f.client,{transport:safe});
-    const pending=f.client.dispatchPap(f.sessionRef,operation,control);
+    const received:(number|undefined)[]=[];
+    const pending=f.client.dispatchPap(f.sessionRef,operation,{...control,observeBusiness(event,status){
+      if(event==='response') received.push(status);
+    }});
     try{
       await Promise.race([started,pending]);
       if(change==='parallel cooldown'){
@@ -102,6 +105,7 @@ for(const change of ['same discovery','new metadata','parallel cooldown'] as con
     }finally{finish();}
     if(change==='new metadata') await assert.rejects(pending,{code:'state_conflict'});
     else assert.equal((await pending).status,200);
+    assert.deepEqual(received,[200]);
     if(change==='parallel cooldown'){
       const cooldowns=Object.values((await f.client.store.read()).cooldowns);
       assert.equal(cooldowns.length,1);
@@ -109,6 +113,41 @@ for(const change of ['same discovery','new metadata','parallel cooldown'] as con
     }
   });
 }
+
+test('revoking Ask in flight keeps the received 429 and blocks dispatch after reauthorization', async t=>{
+  const {transport,idempotencyKey}=await askFixture(t);
+  const safe=new SafeHttpsTransport();
+  let sends=0;
+  Object.assign(safe,{request:transport.request.bind(transport),
+    async requestAsk(url:string,_options:unknown,dispatched:()=>void){
+      dispatched();
+      sends++;
+      if(sends===1) {
+        value(await f.manager.manage({action:'operation/disable',operationRef}));
+        return jsonResponse(url,{answer:{plain:'withheld'}},429,{'retry-after':'60'});
+      }
+      return jsonResponse(url,{answer:{plain:'unexpected retry'}});
+    }});
+  const f=await productFixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport:safe,ucpPlatformProfileUrl:platformUrl});
+  const context=[...f.loader.entries()].find(entry=>entry.options.name==='example/shop')!.fiber!.ctx;
+  const sdk=f.service.acquireBusiness(context);
+  const value=(r:{ok:boolean;value?:unknown})=>{assert(r.ok);return r.value as any;};
+  value(await sdk.connect('shop.example'));
+  const {sessionRef}=value(await f.manager.status()).sessions[0];
+  const {operationRef,askBinding}=value(await sdk.operations()).find((op:any)=>op.operationId==='ask_business');
+  const request={operationRef,expectedAskBinding:askBinding,idempotencyKey,body:{query:'Does it fit?'}};
+  const denied=await sdk.request(request);
+  assert(!denied.ok && denied.error.code==='permission_denied');
+  assert(!JSON.stringify(denied).includes('withheld'));
+  value(await f.manager.manage({action:'operation/enable',operationRef,sessionRef}));
+  const next=await sdk.request({...request,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'});
+  assert.equal(sends,1);
+  assert(!next.ok && next.error.code==='rate_limited' && next.error.businessRequest==='not_sent');
+  assert(Number(next.error.retryAfterSeconds)>0);
+  assert.equal(denied.error.phase,'response');
+  assert.equal(denied.error.businessRequest,'response_received');
+  assert.equal(denied.error.httpStatus,429);
+});
 
 test('UCP Ask negotiates Common REST independently and signs only the discovered public route',async t=>{
   const {f,company,route,platform,business,transport,common,ask,endpoint,path,operation,idempotencyKey,body}=await askFixture(t);
