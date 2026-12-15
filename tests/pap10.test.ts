@@ -485,16 +485,26 @@ test('catalog and checkout require a common Fulfillment parent at the negotiated
   assert(!disjoint.capabilities.includes(fulfillment));
 });
 
-test('Ask pins the approved public session even when both sessions stay connected', async t => {
+for (const autoConnect of [false, true]) for (const mode of ['regular', 'anonymous'] as const) test(
+  'Ask pins the approved session across disable and re-enable, autoConnect='+autoConnect+' mode='+mode, async t => {
   const {transport, path, idempotencyKey} = await askFixture(t);
-  const f = await productFixture(t, {autoConnect:true, businessConsumers:['example/shop'], transport, ucpPlatformProfileUrl:platformUrl});
+  const f = await productFixture(t, {autoConnect, businessConsumers:['example/shop'], transport, ucpPlatformProfileUrl:platformUrl});
   const context = [...f.loader.entries()].find(entry => entry.options.name === 'example/shop')!.fiber!.ctx;
   const sdk = f.service.acquireBusiness(context);
   const value = (r: {ok:boolean; value?:unknown}) => { assert(r.ok); return r.value as any; };
-  const {company} = value(await sdk.connect('shop.example'));
-  const read = async () => value(await sdk.operations()).find((op:{operationId:string}) => op.operationId === 'ask_business');
+  if (!autoConnect) value(await f.select());
+  const company = autoConnect ? value(await sdk.connect('shop.example')).company
+    : value(await f.manager.manage({action:'company/discover', domain:'shop.example'}));
+  const isAsk = (op:{operationId:string}) => op.operationId === 'ask_business';
+  const {operationRef} = value(await f.manager.operations()).find(isAsk);
+  const read = async () => value(await sdk.operations()).find(isAsk);
+  const connect = async () => value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef,mode}));
+  const enable = async (sessionRef:string) => value(await f.manager.manage({action:'operation/enable',operationRef,sessionRef}));
+  const implicit = autoConnect && mode === 'regular';
+  const owner = implicit ? value(await f.manager.status()).sessions[0] : await connect();
+  if (!implicit) await enable(owner.sessionRef);
   const first = await read();
-  const other = value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef}));
+  const other = await connect();
   const current = await read();
   assert.match(current.askBinding, /^[a-f0-9]{64}$/);
   assert.equal(first.askBinding, current.askBinding);
@@ -509,7 +519,16 @@ test('Ask pins the approved public session even when both sessions stay connecte
   assert.equal(value(await sdk.request(request)).status, 200);
   const count = () => transport.calls.filter(c => c.url === path).length;
   const before = count();
-  value(await f.manager.manage({action:'operation/enable',operationRef:first.operationRef,sessionRef:other.sessionRef}));
+  assert.equal(before, 1);
+  value(await f.manager.manage({action:'operation/disable',operationRef}));
+  if (autoConnect) value(await sdk.connect('shop.example'));
+  assert.equal((await read())?.askBinding, undefined);
+  const disabled = await sdk.request(request);
+  assert(!disabled.ok && disabled.error.businessRequest === 'not_sent');
+  assert.equal(count(), before);
+  await enable(owner.sessionRef);
+  assert.equal((await read()).askBinding, first.askBinding);
+  await enable(other.sessionRef);
   const next = await read();
   assert.equal(next.operationRef, first.operationRef);
   assert.notEqual(next.askBinding, first.askBinding);
@@ -520,6 +539,14 @@ test('Ask pins the approved public session even when both sessions stay connecte
   assert.equal(value(await sdk.request({...request,expectedAskBinding:next.askBinding,idempotencyKey:'83b11c34-97a0-4995-bbdc-15199534ddb3'})).status, 200);
   assert.equal(count(), before + 1);
   assert.equal(transport.calls.filter(c=>c.url===path).at(-1)?.options?.body,JSON.stringify(request.body));
+  // The ordinary PAP tool never consumes the private business binding.
+  assert.equal(value(await f.execute('pap_operations')).find(isAsk).askBinding, undefined);
+  assert.equal(value(await f.execute('pap_request',{...unbound,idempotencyKey:'08cf087a-dfdf-4caf-8492-97309d569416'})).status, 200);
+  assert.equal(count(), before + 2);
+  const [initial, switched, ordinary] = transport.calls.filter(c => c.url === path)
+    .map(c => jwtParts(c.options!.headers!['poppy-session']!).payload.sid);
+  assert.notEqual(switched, initial);
+  assert.equal(ordinary, switched);
 });
 
 test('Ask cannot be enabled on a public session opened before UCP negotiation', async t => {
