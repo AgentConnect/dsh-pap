@@ -17,10 +17,6 @@ import { SafeHttpsTransport } from './network.js';
 import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, Operation, PapState, Session, Subject } from './types.js';
 import { httpsUrl, htu, id, isPapLoopbackRedirect, jwtParts, matchedRoute, matchesNegotiatedSession, parseJson, scopeFor, sha256 } from './util.js';
 
-// Common and Shopping can both inherit the origin resource when PRM is absent.
-function sharesAskResource(company: Company, resource: string) {
-  return company.routes.some(route => route.resource === resource && isUcpAsk(route));
-}
 function secureEqual(a: unknown, b: string): boolean {
   return typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
@@ -214,12 +210,12 @@ export class PapClient {
     if (remaining > BigInt(this.options.inlineCooldownWaitMs ?? 1500)) throw cooldownError(state, key, this.clock());
     return remaining;
   }
-  private async awaitCooldown(key: string, context: WaitContext, ask = false): Promise<void> {
+  private async awaitCooldown(key: string, context: WaitContext, includePending = false): Promise<void> {
     const controller = new AbortController(); const waiter = { controller, context }; this.cooldownWaiters.add(waiter);
     try {
       for (;;) {
         if (controller.signal.aborted) throw controller.signal.reason;
-        const state = ask ? await this.store.askSnapshot() : await this.store.read();
+        const state = includePending ? await this.store.askSnapshot() : await this.store.read();
         this.assertWaitActive(state, context); const remaining = this.checkCooldown(state, key);
         if (remaining === 0n) return;
         try { await delay(Math.min(Number(remaining), 50), undefined, { signal: controller.signal }); }
@@ -304,7 +300,8 @@ export class PapClient {
         && (reference === undefined || operationRef(initialCompany, route) === reference)); requirePap(initialRoute, 'unsafe_destination');
       const waitContext: WaitContext = { subjectRef: initialSubject.ref, sessionRef, accountSlot: initialSession.accountSlot, accountEpoch: initialSession.accountSlot ? initial.accountSlots[initialSession.accountSlot]?.epoch : undefined };
       if (waitContext.accountSlot) { requirePap(waitContext.accountEpoch !== undefined, 'reauthorization_required'); accountContext ??= { slot: waitContext.accountSlot, epoch: waitContext.accountEpoch }; }
-      await this.awaitCooldown(resourceCooldownKey(initialCompany.companyId, initialRoute.resource), waitContext, sharesAskResource(initialCompany, initialRoute.resource));
+      // A pending Ask 429 still applies to this resource after discovery drops Common.
+      await this.awaitCooldown(resourceCooldownKey(initialCompany.companyId, initialRoute.resource), waitContext, true);
       await this.ensureCompanyFresh(initialSession.subjectRef);
       const state = await this.store.read(); const session = this.session(state, sessionRef); const subject = this.subject(state, session.subjectRef); const company = this.company(state, subject.companyRef);
       const bound = reference !== undefined && state.product?.operations[reference]?.sessionRef === sessionRef;
@@ -323,7 +320,6 @@ export class PapClient {
         requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
       }
       const publicAsk = isUcpAsk(route);
-      const askResource = sharesAskResource(company, route.resource);
       if (publicAsk) requirePap(!session.accountSlot && !frozen.scopes?.length, 'permission_denied');
       if (publicAsk || route.channel === 'ucp' && (route.operationId === 'get_store_context' || route.operationId === 'list_orders')) {
         const keys = [...new URL(url).searchParams.keys()];
@@ -366,18 +362,17 @@ export class PapClient {
       };
       const lease = await this.lease(subject, 'pap_session', route.resource, url);
       const delegation = await this.delegation(subject, lease, false, allowed);
-      const sign = () => lease.signPapSessionRequest({ key: delegation.key, scope: scopeFor(subject), delegation: delegation.compact, clientId: subject.binding.clientId, sid: session.sid, sub: subject.userId, agentId: subject.agentId, httpMethod: method, httpUri: url, accessToken: grant?.accessToken });
-      let signing: Promise<string> | undefined;
-      await this.store.transaction((current, refresh) => {
-        if (!askResource) return allowed(current);
-        return refresh(() => {
+      const signForResource = async (sign: (current: PapState) => Promise<string>) => {
+        let signing!: Promise<string>;
+        await this.store.transaction((current, refresh) => refresh(() => {
           allowed(current);
-          signing = sign();
+          signing = sign(current);
           // Never hold either lock while waiting on the signer.
           void signing.catch(() => {});
-        });
-      });
-      const sessionJwt = await (signing ?? sign());
+        }));
+        return signing;
+      };
+      const sessionJwt = await signForResource(() => lease.signPapSessionRequest({ key: delegation.key, scope: scopeFor(subject), delegation: delegation.compact, clientId: subject.binding.clientId, sid: session.sid, sub: subject.userId, agentId: subject.agentId, httpMethod: method, httpUri: url, accessToken: grant?.accessToken }));
       this.checkSessionJwt(sessionJwt, delegation, subject, session, method, url, grant?.accessToken);
       const sentHeaders: Record<string, string> = { ...headers, 'poppy-session': sessionJwt, 'poppy-version': session.protocolVersion };
       if (control.operationsApproval) sentHeaders[POPPY_APPROVAL] = approvalHeader(control.operationsApproval);
@@ -396,8 +391,10 @@ export class PapClient {
           requirePap(grant.dpopKey, 'credential_unavailable');
           dpopLease = await this.lease(subject, 'pap_account', grant.resource, url, grant.scope);
           try {
-            const nonce = await this.store.transaction(current => { allowed(current); return current.nonces[`resource:${new URL(url).origin}`]; });
-            sentHeaders.dpop = await dpopLease!.signDpopProof({ key: grant.dpopKey!, scope: scopeFor(subject, grant.accountSlot), httpMethod: method, httpUri: url, accessToken: grant.accessToken, nonce });
+            sentHeaders.dpop = await signForResource(current => dpopLease!.signDpopProof({
+              key: grant.dpopKey!, scope: scopeFor(subject, grant.accountSlot), httpMethod: method, httpUri: url,
+              accessToken: grant.accessToken, nonce: current.nonces[`resource:${new URL(url).origin}`],
+            }));
           } catch (error) {
             if (error instanceof PapError && error.code === 'credential_unavailable') await this.store.transaction(current => { const item = current.grants[grant.ref]; if (item?.generation === grant.generation) { item.status = 'reauthorization_required'; item.generation++; } });
             throw error;
@@ -462,16 +459,13 @@ export class PapClient {
             response = orderPdf && method === 'GET' && isOrderPdfRoute(route)
               ? await this.transport.requestOrderPdf(url, request, dispatch)
               : await this.transport.request(url, request, dispatch);
-          } else if (askResource) {
+          } else {
             let sent!: Promise<HttpResponse>;
             await dispatch(() => {
               sent = this.transport.request(url, request);
               void sent.catch(() => {});
             });
             response = await sent;
-          } else {
-            attempted();
-            response = await this.transport.request(url, request);
           }
           control.observeBusiness?.('response',response.status);
           if (response.status === 429) recordCooldown(current, cooldownKey, response, this.clock());

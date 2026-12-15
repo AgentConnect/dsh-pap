@@ -12,6 +12,7 @@ import {resourceCooldownKey} from '../src/cooldown.js';
 import {PapDiscovery} from '../src/discovery.js';
 import {SafeHttpsTransport} from '../src/network.js';
 import {PapClient} from '../src/client.js';
+import type {HttpTransport} from '../src/types.js';
 import {isUcpRead,negotiateUcp,UCP_VERSION} from '../src/ucp.js';
 import {operationRef,prepareOperation,publicOperations} from '../src/product-operations.js';
 import {binding,FixtureHost,FixtureTransport,jsonResponse,secretKey,secrets} from './fixture.js';
@@ -121,8 +122,8 @@ for(const change of ['same discovery','new metadata','parallel cooldown'] as con
   });
 }
 
-async function connectAskSdk(t:test.TestContext,safe:SafeHttpsTransport,idempotencyKey:string){
-  const f=await productFixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport:safe,ucpPlatformProfileUrl:platformUrl});
+async function connectAskSdk(t:test.TestContext,transport:HttpTransport,idempotencyKey:string){
+  const f=await productFixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport,ucpPlatformProfileUrl:platformUrl});
   const context=[...f.loader.entries()].find(entry=>entry.options.name==='example/shop')!.fiber!.ctx;
   const sdk=f.service.acquireBusiness(context);
   const value=(r:{ok:boolean;value?:unknown})=>{assert(r.ok);return r.value as any;};
@@ -310,29 +311,48 @@ for (const shared of [true, false]) for (const phase of ['signing', 'HTTPS'] as 
   });
 }
 
-for (const shared of [true,false]) test(`Ask 429 blocks only catalog signatures on its own resource, shared=${shared}`,async t=>{
-  const {f,company,route,operation}=await askFixture(t,shared);
-  const catalog=company.routes.find(candidate=>candidate.operationId==='search_catalog')!;
-  assert.equal(route.resource===catalog.resource,shared);
-  const resource=resourceCooldownKey(company.companyId,route.resource);
-  let record!:(response:ReturnType<typeof jsonResponse>,at:number)=>Promise<void>;
-  await f.client.store.transaction((_state,_refresh,prepare)=>{record=prepare(resource);});
-  let release!:()=>void;
-  const paused=new Promise<void>(resolve=>{release=resolve;});
-  f.options.secretStore.getEncryptionKey=async()=>{
-    f.options.secretStore.getEncryptionKey=secrets.getEncryptionKey;
-    await paused;
-    return secretKey;
-  };
-  const pending=record(jsonResponse(operation.url,{},429,{'retry-after':'60'}),Date.now());
-  try {
-    const request=f.client.dispatchPap(f.sessionRef,{url:catalog.template,method:catalog.method,body:'{"query":"socks"}'});
-    if (shared) await assert.rejects(request,{code:'rate_limited'});
-    else assert.equal((await request).status,200);
-    assert.equal(f.host.sessionCount,shared?0:1);
-    assert.equal(f.transport.calls.filter(call=>call.url===catalog.template).length,shared?0:1);
-  } finally {release();await pending;}
-});
+for (const shared of [true,false]) for (const failure of ['none','before signing','before sending'] as const) {
+  test(`Ask 429 gates only the same catalog resource, shared=${shared}, Common PRM failure=${failure}`,async t=>{
+    const {f,company,route,operation,transport}=await askFixture(t,shared);
+    const resource=resourceCooldownKey(company.companyId,route.resource);
+    let record!:(response:ReturnType<typeof jsonResponse>,at:number)=>Promise<void>;
+    await f.client.store.transaction((_state,_refresh,prepare)=>{record=prepare(resource);});
+    if (failure!=='none') {
+      // Rediscovery can withdraw Common while the original Ask is still in flight.
+      const previous=transport.override!;
+      transport.override=(url,options)=>url===origin+'/.well-known/oauth-protected-resource/common/v1'
+        ?jsonResponse(url,{},503):previous(url,options);
+      await f.client.resolvePapCompany('shop.example');
+    }
+    const current=(await f.client.store.read()).companies[company.ref]!;
+    assert.equal(current.routes.some(candidate=>candidate.operationId==='ask_business'),failure==='none');
+    const catalog=current.routes.find(candidate=>candidate.operationId==='search_catalog')!;
+    assert.equal(route.resource===catalog.resource,shared);
+    const reader=new PapClient(f.options,transport);
+    let release!:()=>void;
+    const paused=new Promise<void>(resolve=>{release=resolve;});
+    let pending:Promise<void>|undefined;
+    const receiveLimit=()=>{
+      f.options.secretStore.getEncryptionKey=async()=>{
+        f.options.secretStore.getEncryptionKey=secrets.getEncryptionKey;
+        await paused;
+        return secretKey;
+      };
+      pending=record(jsonResponse(operation.url,{},429,{'retry-after':'60'}),Date.now());
+    };
+    const late=failure==='before sending';
+    if (!late) receiveLimit();
+    try {
+      const request=reader.dispatchPap(f.sessionRef,{url:catalog.template,method:catalog.method,body:'{"query":"socks"}'},
+        late ? {assertConsent:async()=>receiveLimit()} : {});
+      if (shared) await assert.rejects(request,{code:'rate_limited'});
+      else assert.equal((await request).status,200);
+      assert(pending);
+      assert.equal(f.host.sessionCount,shared&&!late?0:1);
+      assert.equal(transport.calls.filter(call=>call.url===catalog.template).length,shared?0:1);
+    } finally {release();await pending;}
+  });
+}
 
 test('Ask 429 survives a failed commit, rejects corrupt pending records and recovers in another process',async t=>{
   const {f,company,route,operation}=await askFixture(t);
@@ -802,6 +822,65 @@ test('catalog and checkout require a common Fulfillment parent at the negotiated
   const disjoint = select([catalog],[checkout]);
   assert.deepEqual(disjoint.fulfillmentParents, []);
   assert(!disjoint.capabilities.includes(fulfillment));
+});
+
+test('Ask checks the selected discovery generation before approval and again before signing',async t=>{
+  const {transport,path,idempotencyKey}=await askFixture(t);
+  const {f,sdk,value,request}=await connectAskSdk(t,transport,idempotencyKey);
+  const generation=async()=>value(await sdk.status()).companies[0].discoveryGeneration as number;
+  const pinned={...request,expectedAskDiscoveryGeneration:await generation()};
+  f.policy.set('read','ask');
+  let approval!:()=>void;
+  const waiting=new Promise<void>(resolve=>{approval=resolve;});
+  const pending=sdk.request(pinned,undefined,phase=>{if(phase==='approval')approval();});
+  await Promise.race([waiting,pending]);
+  assert.equal(f.consent.requests,1);
+  // Same route, session and metadata, but the store was checked against an older discovery.
+  value(await sdk.connect('shop.example'));
+  const latest=await generation();
+  assert(latest>pinned.expectedAskDiscoveryGeneration);
+  f.consent.approve();
+  const during=await pending;
+  assert(!during.ok && during.error.code==='state_conflict' && during.error.businessRequest==='not_sent');
+  const stale=await sdk.request(pinned);
+  assert(!stale.ok && stale.error.code==='state_conflict' && stale.error.businessRequest==='not_sent');
+  assert.equal(f.consent.requests,1);
+  assert.equal(f.host.sessionCount,0);
+  assert(!transport.calls.some(call=>call.url===path));
+  f.policy.set('read','allow');
+  const current={...request,expectedAskDiscoveryGeneration:latest};
+  assert.equal(value(await sdk.request(current)).status,200);
+  const sent=transport.calls.filter(call=>call.url===path);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0]!.options?.body,JSON.stringify(request.body));
+  assert(!Object.keys(sent[0]!.options!.headers!).some(key=>/discovery|binding/i.test(key)));
+  const catalog=value(await sdk.operations()).find((op:any)=>op.operationId==='search_catalog');
+  for (const invalid of [
+    {...current,expectedAskBinding:undefined},
+    {...current,operationRef:catalog.operationRef,expectedAskBinding:undefined},
+    ...[0,-1,1.5,Number.MAX_SAFE_INTEGER+1].map(expectedAskDiscoveryGeneration=>({...current,expectedAskDiscoveryGeneration})),
+  ]) {
+    const result=await sdk.request(invalid);
+    assert(!result.ok && result.error.businessRequest==='not_sent');
+  }
+  assert.equal(f.host.sessionCount,1);
+});
+
+test('Ask keeps a dispatched reply after identical rediscovery with a pinned generation',async t=>{
+  const {transport,idempotencyKey}=await askFixture(t);
+  const safe=new SafeHttpsTransport();
+  safe.request=transport.request.bind(transport);
+  const {sdk,value,request}=await connectAskSdk(t,safe,idempotencyKey);
+  const generation=async()=>value(await sdk.status()).companies[0].discoveryGeneration as number;
+  const expectedAskDiscoveryGeneration=await generation();
+  safe.requestAsk=async(url,_options,dispatched,gate)=>{
+    await gate!(dispatched);
+    value(await sdk.connect('shop.example'));
+    return jsonResponse(url,{answer:{plain:'Size up once.'}});
+  };
+  const answer=value(await sdk.request({...request,expectedAskDiscoveryGeneration}));
+  assert.equal(answer.body.answer.plain,'Size up once.');
+  assert(await generation()>expectedAskDiscoveryGeneration);
 });
 
 for (const autoConnect of [false, true]) for (const mode of ['regular', 'anonymous'] as const) test(

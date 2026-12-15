@@ -56,8 +56,8 @@ for(const action of ['disconnect','close','signout']as const)test(`P22 ${action}
   const current=action==='signout'?await account(f):{sessionRef:f.sessionRef,accountSlot:undefined};
   f.transport.override=url=>url.includes('/api/cart')?jsonResponse(url,{},429,{'retry-after':'1'}):undefined;
   await assert.rejects(f.client.dispatchPap(current.sessionRef,{url:'https://shop.example/api/cart'}),fails('rate_limited'));const count=f.host.sessionCount;
-  let observed:()=>void=()=>{};const waiting=new Promise<void>(resolve=>observed=resolve);const read=f.client.store.read.bind(f.client.store);let reads=0;
-  f.client.store.read=async()=>{const state=await read();if(++reads>=2)observed();return state;};
+  let observed:()=>void=()=>{};const waiting=new Promise<void>(resolve=>observed=resolve);const check=f.client.checkCooldown.bind(f.client);
+  f.client.checkCooldown=(state,key)=>{const remaining=check(state,key);if(remaining>0n)observed();return remaining;};
   const pending=f.client.dispatchPap(current.sessionRef,{url:'https://shop.example/api/cart'}).then(()=>'',error=>(error as PapError).code);
   await waiting;
   const stopped=action==='disconnect'?new PapClient(f.options,f.transport).disconnectPap(current.sessionRef):action==='close'?Promise.resolve(f.client.close()):f.client.signOutAccount(f.subjectRef,current.accountSlot!);
@@ -69,6 +69,36 @@ for(const action of ['disconnect','close','signout']as const)test(`P22 ${action}
 test('P22 scope and lease are rechecked after cooldown without signing or sending',async t=>{
   const f=await setup(t,true);const current=await account(f);f.transport.override=url=>url.includes('/api/cart')?jsonResponse(url,{},429,{'retry-after':'1'}):undefined;await assert.rejects(f.client.dispatchPap(current.sessionRef,{url:'https://shop.example/api/cart'}),fails('rate_limited'));const count=f.host.sessionCount;const pending=f.client.dispatchPap(current.sessionRef,{url:'https://shop.example/api/cart',scopes:['orders:read']});await sleep(80);await f.client.store.transaction(state=>{state.grants[current.grantRef]!.scope=[];});await assert.rejects(pending,fails('insufficient_scope'));assert.equal(f.host.sessionCount,count);
   const g=await setup(t);g.transport.override=url=>url.includes('/api/cart')?jsonResponse(url,{},429,{'retry-after':'1'}):undefined;await assert.rejects(g.client.dispatchPap(g.sessionRef,{url:'https://shop.example/api/cart'}),fails('rate_limited'));const before=g.host.sessionCount;const revoked=g.client.dispatchPap(g.sessionRef,{url:'https://shop.example/api/cart'});await sleep(80);g.host.active=false;await assert.rejects(revoked,fails('permission_denied'));assert.equal(g.host.sessionCount,before);
+});
+
+test('A pending Ask 429 after the session signature blocks a same-resource DPoP proof and send',async t=>{
+  const f=await setup(t,true);
+  const current=await account(f);
+  const before=f.host.dpopCount;
+  const resource=resourceCooldownKey(f.companyId,'https://shop.example');
+  const writerSecrets={...secrets};
+  const writer=new PapClient({...f.options,secretStore:writerSecrets},f.transport);
+  let record!:(response:ReturnType<typeof jsonResponse>,at:number)=>Promise<void>;
+  await writer.store.transaction((_state,_refresh,prepare)=>{record=prepare(resource);});
+  let release!:()=>void;
+  const paused=new Promise<void>(resolve=>{release=resolve;});
+  writerSecrets.getEncryptionKey=async()=>{await paused;return secretKey;};
+  let pending:Promise<void>|undefined;
+  const acquire=f.host.acquire.bind(f.host);
+  f.host.acquire=async(...args)=>{
+    const lease=await acquire(...args);
+    return {...lease,signPapSessionRequest:async input=>{
+      const signature=await lease.signPapSessionRequest(input);
+      pending=record(jsonResponse('https://shop.example/common/ask',{},429,{'retry-after':'60'}),Date.now());
+      return signature;
+    }};
+  };
+  try {
+    await assert.rejects(f.client.dispatchPap(current.sessionRef,{url:'https://shop.example/api/cart'}),fails('rate_limited'));
+    assert(pending);
+    assert.equal(f.host.dpopCount,before);
+    assert(!f.transport.calls.some(call=>call.url.endsWith('/api/cart')));
+  } finally {release();await pending;}
 });
 
 test('P22 AS cooldown blocks assertions across clients but not a valid resource call on the same origin',async t=>{

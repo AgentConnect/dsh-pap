@@ -109,6 +109,9 @@ export function prepareOperation(state: PapState, input: PapOperationRequest): {
 /** Exact transient approval from the Host consent path; never persists a route permission. */
 export function prepareDiscoveredOperation(state: PapState, input: PapOperationRequest, approval: ProductOperationApproval): { operation: Operation; approval: ProductOperationApproval } {
   const { company, route } = findOperation(state, input.operationRef);
+  if (input.expectedAskDiscoveryGeneration !== undefined) {
+    requirePap(input.expectedAskBinding && input.expectedAskDiscoveryGeneration === company.generation, 'state_conflict');
+  }
   if (input.expectedAskBinding !== undefined) {
     requirePap(isUcpAsk(route) && input.expectedAskBinding === askBinding(state, company, input.operationRef, approval), 'state_conflict');
   }

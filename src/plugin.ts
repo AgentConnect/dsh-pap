@@ -441,6 +441,11 @@ export class PapService extends Service {
             assertAllowed: state => {
               checkRequest(); this.credentialHistory.assertUsable(); assertOperation(state);
               if (parsed.data.expectedAskBinding) {
+                // A fresh discovery invalidates the store check before dispatch.
+                // In-flight replies already have their own metadata and session checks.
+                if (!businessResponseReceived && parsed.data.expectedAskDiscoveryGeneration !== undefined) {
+                  requirePap(state.companies[company.ref]?.generation === parsed.data.expectedAskDiscoveryGeneration, 'state_conflict');
+                }
                 const live = state.sessions[prepared.approval.sessionRef];
                 requirePap(live && live.generation === session?.generation, 'state_conflict');
               }
