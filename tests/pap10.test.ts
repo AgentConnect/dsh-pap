@@ -668,3 +668,41 @@ test('regular Ask reconnect exposes explicit reauthorization without a version c
   assert.equal(value(await send(current.askBinding)).status,200);
   assert.equal(transport.calls.filter(call=>call.url===path).length,1);
 });
+
+for (const anonymous of [true,false]) test('late Ask remains bound after disconnect, anonymous='+anonymous,async t=>{
+  const {transport,path,idempotencyKey,business,ask:cap}=await askFixture(t);
+  delete business.ucp.capabilities[cap];
+  const f=await productFixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport,ucpPlatformProfileUrl:platformUrl});
+  const context=[...f.loader.entries()].find(entry=>entry.options.name==='example/shop')!.fiber!.ctx;
+  const sdk=f.service.acquireBusiness(context);
+  const value=(r:{ok:boolean;value?:unknown})=>{assert(r.ok);return r.value as any};
+  const read=async()=>value(await sdk.operations()).find((op:any)=>op.operationId==='ask_business');
+  const {company}=value(await sdk.connect('shop.example'));
+  const session=value(await f.manager.status()).sessions[0];
+  assert.equal(await read(),undefined);
+  business.ucp.capabilities[cap]=[{version:UCP_VERSION}];
+  const engine=(f.service as unknown as {client:PapClient}).client;
+  await engine.resolvePapCompany('shop.example');
+  const {operationRef}=await read();
+  const send=(expectedAskBinding?:string)=>sdk.request({operationRef,idempotencyKey,expectedAskBinding,body:{query:'Material?'}});
+  // Refreshing a profile alone must not select an arbitrary active session.
+  assert.equal((await read()).askBinding,undefined);
+  assert(!(await send()).ok);
+  value(await sdk.connect('shop.example'));
+  const current=await read();
+  assert.ok(current.askBinding);
+  assert.equal(value(await send(current.askBinding)).status,200);
+  if(anonymous)value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef,mode:'anonymous'}));
+  value(await f.manager.manage({action:'session/disconnect',sessionRef:session.sessionRef}));
+  if(!anonymous){
+    value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef}));
+    value(await sdk.connect('shop.example'));
+  }
+  const pending=await read();
+  assert.equal(pending.enabled,false);
+  assert.equal(pending.unavailableReason,'operation_reauthorization_required');
+  assert.equal(pending.askBinding,undefined);
+  assert(!(await send(current.askBinding)).ok);
+  assert(!(await send()).ok);
+  assert.equal(transport.calls.filter(c=>c.url===path).length,1);
+});

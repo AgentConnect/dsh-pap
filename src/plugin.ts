@@ -547,6 +547,8 @@ export class PapService extends Service {
     requirePap(!state.product?.disabled?.includes(input.operationRef), 'permission_denied');
     const { company, route } = findOperation(state, input.operationRef);
     const existing = state.product?.operations[input.operationRef];
+    // Ask dispatch must never fall back to a different public identity.
+    if (isUcpAsk(route)) requirePap(existing, 'operation_reauthorization_required');
     if (existing) assertApproval(state, input.operationRef, existing);
     const session = operationSession(state, company, existing);
     requirePap(session?.connected, 'disconnected');
@@ -652,13 +654,16 @@ export class PapService extends Service {
     await engine.store.transaction(state => {
       check(); this.assertCurrentEngine(engine);
       const storedSession = state.sessions[sessionRef]; requirePap(storedSession?.connected, 'disconnected');
-      if (storedSession.autoReadConfigured) return; // Preserve explicit operation disables on repeated discovery.
+      // A compatible session can gain Ask after the first discovery.
+      const configured = storedSession.autoReadConfigured;
       storedSession.autoReadConfigured = true;
       const current = state.companies[company.companyRef]; requirePap(current, 'discovery_failed');
+      if (configured && !current.routes.some(isUcpAsk)) return;
       for (const raw of publicOperations(state)) {
-        const operation = raw as { companyRef: string; operationRef: string; method: string };
-        if (operation.companyRef !== company.companyRef) continue;
+        const operation = raw as { companyRef: string; operationRef: string; operationId?: string };
+        if (operation.companyRef !== company.companyRef || (configured && operation.operationId !== 'ask_business')) continue;
         const { route } = findOperation(state, operation.operationRef);
+        if (configured && !isUcpAsk(route)) continue;
         if (!isUcpRead(route) && (!['GET','HEAD'].includes(route.method) || route.requiresConsent)) continue;
         const prior = state.product?.operations[operation.operationRef];
         // A new session may bootstrap Ask, but only the owner can replace an

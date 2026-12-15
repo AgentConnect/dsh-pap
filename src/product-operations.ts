@@ -37,6 +37,7 @@ export function matchesOperationSession(session: Session, company: Company, rout
 }
 
 function askBinding(state: PapState, company: Company, reference: string, approval?: ProductOperationApproval) {
+  if (!approval) return;
   const session = operationSession(state, company, approval);
   if (!session || !supportsAsk(session, company)) return;
   return sha256Hex(JSON.stringify([reference, session.ref, session.generation]));
@@ -58,7 +59,7 @@ export function publicOperations(state: PapState, enabledOnly = false, managemen
     const reference = operationRef(company, route); const approval = state.product?.operations[reference];
     const session = approval && state.sessions[approval.sessionRef];
     const retired = approval && retiredAnonymousAsk(state, company, route, approval);
-    const needsReauthorization = Boolean(retired || (session && !matchesOperationSession(session, company, route)));
+    const needsReauthorization = Boolean(retired || (!session && isUcpAsk(route)) || (session && !matchesOperationSession(session, company, route)));
     if (enabledOnly && (!approval || needsReauthorization)) continue;
     const subject = session && state.subjects[session.subjectRef];
     let reauthorization: { scopes: string[]; sessionRef?: string; anonymousSessionRef?: string } | undefined;
