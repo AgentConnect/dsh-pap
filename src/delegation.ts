@@ -23,7 +23,7 @@ export function checkDelegation(jwt: string, key: KeyRef, clientId: string, iden
   return exp * 1000;
 }
 export class DelegationAttemptFailure extends Error {
-  constructor(readonly code: import('./errors.js').PapErrorCode, readonly key: KeyRef, readonly retired: boolean) { super('Delegation attempt failed'); }
+  constructor(readonly code: import('./errors.js').PapErrorCode, readonly key: KeyRef) { super('Delegation attempt failed'); }
 }
 export async function newDelegation(subject: Subject, lease: PapSigningLease, generation: number, now: number, operationId: string, signal?: AbortSignal): Promise<Delegation> {
   const scope = scopeFor(subject);
@@ -38,9 +38,7 @@ export async function newDelegation(subject: Subject, lease: PapSigningLease, ge
     await waitForGuard(signal, () => lease.assertActive());
     return { subjectRef: subject.ref, key, compact, expiresAt, generation };
   } catch (error) {
-    // On cancellation, the caller persists this handle for retirement before reuse.
-    let retired = false;
-    try { await waitForGuard(signal, () => lease.retireTemporaryKey(key, scope)); retired = true; } catch {}
-    throw new DelegationAttemptFailure(error instanceof PapError ? error.code : 'delegation_blocked', key, retired);
+    // Commit the failed handle before retiring it, just as for a replaced delegation.
+    throw new DelegationAttemptFailure(error instanceof PapError ? error.code : 'delegation_blocked', key);
   }
 }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import {fixture as productFixture} from './helpers/product-fixture.js';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
+import {mkdtemp,readFile,readdir,rm,stat,writeFile} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import https from 'node:https';
 import lockfile from 'proper-lockfile';
@@ -215,6 +215,114 @@ for(const stage of ['create','renew'] as const)for(const end of ['cancel','timeo
     assert.equal(transport.calls.filter(c=>c.url===path).length,1);
   });
 }
+
+for(const stage of ['failed issue','renewal','receipt save'] as const)for(const end of ['cancel','timeout'] as const){
+  test('Ask retirement during '+stage+' on '+end+' survives a late success', {timeout:10000},async t=>{
+    const {f,operation,path,transport}=await askFixture(t);
+    const expire=()=>f.client.store.transaction(state=>{state.delegations[f.subjectRef]!.expiresAt=Date.now()+15000;});
+    if(stage!=='failed issue'){
+      await f.client.dispatchPap(f.sessionRef,operation);
+      await expire();
+      transport.calls.length=0;
+    }
+    const safe=new SafeHttpsTransport({timeoutMs:end==='timeout'?500:5000});
+    safe.requestAsk=async(url,options,dispatched,gate)=>{
+      await gate!(dispatched);
+      return transport.request(url,options);
+    };
+    Object.assign(f.client,{transport:safe});
+    let enter!:()=>void, release!:()=>void;
+    const entered=new Promise<void>(resolve=>{enter=resolve;});
+    const held=new Promise<void>(resolve=>{release=resolve;});
+    const acquire=f.host.acquire.bind(f.host);
+    let failIssue=stage==='failed issue', holdStore=false, first=true;
+    f.host.acquire=async(...args)=>{
+      const lease=await acquire(...args);
+      return {...lease,async issuePapDelegation(...input){
+        if(failIssue){failIssue=false;throw new Error('interrupted issuance');}
+        return lease.issuePapDelegation(...input);
+      },async retireTemporaryKey(...input){
+        // The real Host advances the generation. Retiring the old key twice fails.
+        await lease.retireTemporaryKey(...input);
+        if(!first)return;
+        first=false;
+        if(stage==='receipt save')holdStore=true;
+        else{enter();await held;}
+      }};
+    };
+    const readKey=f.options.secretStore.getEncryptionKey;
+    f.options.secretStore.getEncryptionKey=async(...args)=>{
+      if(holdStore){holdStore=false;enter();await held;}
+      return readKey(...args);
+    };
+    const controller=new AbortController();
+    const pending=f.client.dispatchPap(f.sessionRef,operation,{signal:controller.signal})
+      .then(()=> 'sent',error=>error.code);
+    const independent=new PapClient(f.options,transport);
+    try {
+      await Promise.race([entered,pending.then(()=>assert.fail('retirement not reached'))]);
+      if(end==='cancel')controller.abort();
+      assert.equal(await Promise.race([pending,delay(1300,'blocked',{ref:false})]),
+        end==='cancel'?'disconnected':'request_not_sent');
+      // A paused Host must not keep the lock. Before its receipt, even a
+      // missing key does not establish success and cannot permit replacement.
+      const state=await independent.store.read();
+      if(stage!=='failed issue')await expire();
+      if(stage!=='receipt save'){
+        assert.equal(Object.keys(state.retirements).length,1);
+        await assert.rejects(independent.dispatchPap(f.sessionRef,operation),{code:'delegation_blocked'});
+      }
+      assert(!transport.calls.some(c=>c.url===path));
+    } finally {release();await pending;}
+    const restarted=new PapClient(f.options,transport);
+    await restarted.recover();
+    assert.equal((await restarted.dispatchPap(f.sessionRef,operation)).status,200);
+    const after=await restarted.store.read();
+    assert.equal(Object.keys(after.retirements).length,0);
+    assert.equal(after.delegationAttempts[f.subjectRef]!.sequence,stage==='failed issue'?2:3);
+    assert.equal(f.host.keys.size,1);
+    assert.equal(transport.calls.filter(c=>c.url===path).length,1);
+  });
+}
+
+test('Ask retirement receipts require the exact pending key and survive an interrupted state commit',async t=>{
+  const {f,operation,transport}=await askFixture(t);
+  await f.client.dispatchPap(f.sessionRef,operation);
+  const state=await f.client.store.read();
+  const {key}=state.delegations[f.subjectRef]!;
+  const item={subjectRef:f.subjectRef,key};
+  const root=f.options.stateRoot;
+  const receipts=async()=>(await readdir(root)).filter(name=>name.startsWith('pap-retired-'));
+  await f.client.rotateDelegation(f.subjectRef);
+  const [receipt]=await receipts();
+  assert(receipt && /^pap-retired-[0-9a-f]{64}$/.test(receipt));
+  const file=await stat(join(root,receipt));
+  if(process.platform!=='win32')assert.equal(file.mode&0o777,0o600);
+  assert.equal(file.size,0);
+  const restarted=new PapClient(f.options,transport);
+  await assert.rejects(restarted.store.transaction(current=>{
+    assert(!current.retirements[key.handle]);
+    throw new Error('rollback');
+  }),/rollback/);
+  assert.deepEqual(await receipts(),[receipt]);
+  await restarted.recover();
+  assert.deepEqual(await receipts(),[]);
+  assert(!Object.keys((await restarted.store.read()).retirements).length);
+  // Neither a forged marker nor a valid stale receipt can acknowledge another key.
+  for(const other of [
+    {...item,subjectRef:'other'},
+    {...item,key:{...key,generation:key.generation+1}},
+    {...item,key:{...key,thumbprint:'other'}},
+    {...item,key:{...key,handle:'replacement'}},
+  ]){
+    await restarted.store.transaction(current=>{current.retirements={[other.key.handle]:other};});
+    await writeFile(join(root,receipt),'');
+    await writeFile(join(root,'pap-retired-'+'0'.repeat(64)),'');
+    await restarted.recover();
+    assert.deepEqual((await restarted.store.read()).retirements[other.key.handle],other);
+    assert.deepEqual(await receipts(),[]);
+  }
+});
 
 for(const phase of ['before DNS','during DNS','after DNS','preflight lock','state lock','cooldown lock','after launch'] as const)
 for(const end of ['timeout','cancel'] as const){

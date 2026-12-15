@@ -261,7 +261,7 @@ export class PapClient {
       } catch (error) {
         if (error instanceof DelegationAttemptFailure) {
           current.status = 'failed';
-          if (!error.retired) state.retirements[error.key.handle] = { subjectRef: subject.ref, key: error.key };
+          state.retirements[error.key.handle] = { subjectRef: subject.ref, key: error.key };
         }
         // Before a handle was returned, creation may have succeeded: preserve its operation id for recovery.
         // Commit the reservation or pending retirement even on interruption.
@@ -274,16 +274,15 @@ export class PapClient {
         return { errorCode: error instanceof PapError || error instanceof DelegationAttemptFailure ? error.code : 'delegation_blocked' as const };
       }
     }, signal);
-    if (result.errorCode) throw new PapError(result.errorCode);
     await this.cleanupRetirements(subject, lease, signal);
+    if (result.errorCode) throw new PapError(result.errorCode);
     return result.delegation!;
   }
   private async cleanupRetirements(subject: Subject, lease: PapSigningLease, signal?: AbortSignal): Promise<void> {
     const pending = Object.values((await this.store.read(signal)).retirements).filter(x => x.subjectRef === subject.ref);
     for (const item of pending) {
       try {
-        await waitForGuard(signal, () => lease.retireTemporaryKey(item.key, scopeFor(subject)));
-        await this.store.transaction(state => { delete state.retirements[item.key.handle]; });
+        await this.store.retire(item, () => lease.retireTemporaryKey(item.key, scopeFor(subject)), signal);
       } catch { signal?.throwIfAborted(); /* Keep the durable retirement until recovery. */ }
     }
   }

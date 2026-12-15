@@ -22,6 +22,7 @@ async function waitForLockRetry(failure: unknown, attempt: number, signal: Abort
   catch (error) { signal.throwIfAborted(); throw error; }
 }
 
+type Retirement = PapState['retirements'][string];
 type RecordAsk = (response: HttpResponse, receivedAt: number) => Promise<void>;
 type PrepareAsk = (resource: string) => RecordAsk;
 type AdmitResource = (start: (current: PapState) => void, authorize: (signal: AbortSignal) => Promise<void>, signal?: AbortSignal) => Promise<void>;
@@ -243,6 +244,46 @@ export class PapStore {
       return result;
     } finally { key.fill(0); release?.(); }
   }
+  // The Host cannot retire the same generation twice. A positive receipt
+  // must survive cancellation before the next encrypted state write. The
+  // opaque file name is an authenticator, never a handle or a signing key.
+  private retirementReceipt(key: Buffer, item: Retirement) {
+    const { handle, generation, thumbprint, purpose } = item.key;
+    const tag = createHmac('sha256', key).update(JSON.stringify([
+      'pap-retired/1', this.namespace, item.subjectRef, handle, generation, thumbprint, purpose,
+    ])).digest('hex');
+    return 'pap-retired-' + tag;
+  }
+  async retire(item: Retirement, retire: () => Promise<void>, signal?: AbortSignal) {
+    const key = await this.key(true, signal);
+    let name: string;
+    try {
+      // Authenticate the current key and pending entry before calling the Host.
+      const bytes = await this.bytes(this.path);
+      requirePap(bytes, 'state_corrupt');
+      const live = this.decodeState(bytes, key).retirements[item.key.handle];
+      name = this.retirementReceipt(key, item);
+      if (!live || this.retirementReceipt(key, live) !== name) return;
+    } finally { key.fill(0); }
+    await waitForGuard(signal, async () => {
+      await retire();
+      // Only this local receipt can complete late. No state lock is held.
+      writeFileSync(join(this.root, name), '', { flag: 'wx', mode: 0o600, flush: true });
+      await syncDirectory(this.root);
+    });
+    // The next ordinary state transaction will consume the receipt.
+  }
+  private applyRetirements(state: PapState, key: Buffer, sweep: boolean) {
+    if (!sweep && !Object.keys(state.retirements).length) return [];
+    // Only files observed under this lock can be removed after the commit.
+    // Concurrent acknowledgments arriving later survive for the next reader.
+    const receipts = readdirSync(this.root, { withFileTypes: true })
+      .filter(file => file.isFile() && /^pap-retired-[a-f0-9]{64}$/.test(file.name)).map(file => file.name);
+    for (const [handle, item] of Object.entries(state.retirements)) {
+      if (receipts.includes(this.retirementReceipt(key, item))) delete state.retirements[handle];
+    }
+    return receipts;
+  }
   private async lockState(signal?: AbortSignal) {
     if (!signal) return lockfile.lock(this.root, { ...lockOptions, realpath: true });
     // The lock library's internal backoff is not cancellable. Never leave a
@@ -253,7 +294,7 @@ export class PapStore {
       catch (error) { await waitForLockRetry(error, attempt, signal); }
     }
   }
-  async transaction<T>(fn: (state: PapState, refreshCooldowns: () => Promise<void>, prepareAsk: PrepareAsk) => T | Promise<T>, signal?: AbortSignal): Promise<T> {
+  async transaction<T>(fn: (state: PapState, refreshCooldowns: () => Promise<void>, prepareAsk: PrepareAsk) => T | Promise<T>, signal?: AbortSignal, sweepRetirements = false): Promise<T> {
     signal?.throwIfAborted();
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const release = await this.lockState(signal);
@@ -262,11 +303,14 @@ export class PapStore {
       const bytes = await this.bytes(this.path);
       key = await this.key(bytes !== undefined, signal);
       const state = bytes ? this.decodeState(bytes, key) : empty();
+      const receipts = this.applyRetirements(state, key, sweepRetirements);
       const refreshCooldowns = () => this.mergeAskCooldowns(state, key!);
       await refreshCooldowns();
       const result = await fn(state, refreshCooldowns, resource => this.prepareAsk(key!, resource));
       state.generation++;
       await this.save('state', key, state);
+      // Failure to remove an already committed receipt cannot undo the transaction.
+      for (const file of receipts) await rm(join(this.root, file), { force: true }).catch(() => {});
       return structuredClone(result);
     } finally { key?.fill(0); await release(); }
   }
@@ -275,7 +319,7 @@ export class PapStore {
     await this.transaction(state => {
       for (const grant of Object.values(state.grants)) if (grant.status === 'refreshing') { grant.status = 'uncertain'; grant.generation++; }
       for (const tx of Object.values(state.transactions)) if (tx.status === 'exchanging') tx.status = 'failed';
-    });
+    }, undefined, true);
     // Fold interrupted writes into the canonical file even without a new 429.
     if (this.pendingFiles().length) await this.commitCooldowns();
   }

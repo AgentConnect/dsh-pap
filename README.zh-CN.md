@@ -241,6 +241,8 @@ close、断开和账户退出可取消等待；这些动作不清除共享 fence
 
 取消委托申请时，PAP 先保存恢复状态再释放状态锁。若宿主尚未返回密钥句柄，重试时沿用原来的创建操作 ID。若已收到句柄但未完成委托签发，PAP 会先记录待回收的密钥，下一次创建密钥前必须完成回收。宿主已开始的操作可能在本地继续执行，迟到的结果不能触发业务请求。
 
+委托签发失败或轮换时，PAP 先持久保存待退役记录，再请求宿主退役密钥。宿主确认成功后，即使原调用已取消，PAP 也会在状态锁外写入私有空回执 `pap-retired-*`。文件名用 HMAC 绑定身份命名空间、主体、句柄、代次、用途和密钥指纹。下一次状态事务核验回执，在加密状态提交后才清理回执。恢复时也会清理过期回执。密钥不可用或宿主响应丢失都不能证明退役成功。若宿主已完成退役但成功结果未能持久保存，系统会继续阻止新建密钥，直到能够确认退役。
+
 401/403 优先解析标准 Bearer/DPoP WWW-Authenticate，支持多 challenge、quoted comma/escape，重复或歧义参数拒绝。`PapError.authHint` 只可能包含固定 scheme、当前 Company 已广告的合法 scope 和当前 resource 的精确标准 PRM URL；realm、error_description、任意 URL/query 或远端秘密不会进入提示/日志。提示不触发 metadata fetch、resource 切换、Token 请求或扩权。非标准 Session/旧登录错误不能通过 OAuth challenge 触发新 sid 或副作用重放。
 
 定向回归入口：`npm run test:p22`。该入口仅 owning client/storage/HTTP 检查，不运行 System Test 或产品 E2E。
