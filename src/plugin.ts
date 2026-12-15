@@ -365,6 +365,9 @@ export class PapService extends Service {
         try {
         const snapshot = await engine.store.read(); requirePap(snapshot.credentialVault?.completeness==='complete','credential_history_incomplete');
         const { company, route } = findOperation(snapshot, parsed.data.operationRef);
+        // Business clients receive a binding from operations(). A missing pin
+        // cannot distinguish a fresh question from a retry on a new session.
+        if (business && isUcpAsk(route)) requirePap(parsed.data.expectedAskBinding, 'state_conflict');
         const pdf = business && route.operationId === 'commerce.orders.file';
         requirePap(!pdf || isOrderPdfRoute(route) && /^[a-f0-9]{64}$/.test(parsed.data.path?.sha256 ?? ''), 'permission_denied');
         const domain=this.config.autoConnect===true;

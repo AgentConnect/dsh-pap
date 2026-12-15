@@ -498,7 +498,14 @@ test('Ask pins the approved public session even when both sessions stay connecte
   const current = await read();
   assert.match(current.askBinding, /^[a-f0-9]{64}$/);
   assert.equal(first.askBinding, current.askBinding);
-  const request = {operationRef:first.operationRef, expectedAskBinding:first.askBinding, idempotencyKey, body:{query:'Does it fit?'}};
+  const unbound = {operationRef:first.operationRef, idempotencyKey, body:{query:'Does it fit?'}};
+  const rejectUnbound = async () => {
+    const result = await sdk.request(unbound);
+    assert(!result.ok && result.error.code === 'state_conflict' && result.error.businessRequest === 'not_sent');
+  };
+  await rejectUnbound();
+  assert.equal(transport.calls.filter(c => c.url === path).length, 0);
+  const request = {...unbound, expectedAskBinding:first.askBinding};
   assert.equal(value(await sdk.request(request)).status, 200);
   const count = () => transport.calls.filter(c => c.url === path).length;
   const before = count();
@@ -506,6 +513,7 @@ test('Ask pins the approved public session even when both sessions stay connecte
   const next = await read();
   assert.equal(next.operationRef, first.operationRef);
   assert.notEqual(next.askBinding, first.askBinding);
+  await rejectUnbound();
   const stale = await sdk.request(request);
   assert(!stale.ok && stale.error.code === 'state_conflict' && stale.error.businessRequest === 'not_sent');
   assert.equal(count(), before);
