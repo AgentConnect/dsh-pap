@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import lockfile from 'proper-lockfile';
 import type { HostSecretStore } from './host.js';
 import { recordCooldown } from './cooldown.js';
@@ -15,6 +16,7 @@ const lockOptions = { stale: 30000, update: 5000, retries: { retries: 80, minTim
 
 type RecordAsk = (response: HttpResponse, receivedAt: number) => Promise<void>;
 type PrepareAsk = (resource: string) => RecordAsk;
+type RefreshCooldowns = (dispatch?: () => void, authorize?: () => Promise<void>) => Promise<void>;
 type FileKind = 'state' | 'ask-cooldowns' | 'ask-pending';
 
 /** Encrypted, cross-process serialized transactions. The master key stays in Host secret storage. */
@@ -186,7 +188,7 @@ export class PapStore {
       } finally { await release(); }
     } finally { key.fill(0); }
   }
-  async transaction<T>(fn: (state: PapState, refreshCooldowns: (dispatch?: () => void) => Promise<void>, prepareAsk: PrepareAsk) => T | Promise<T>): Promise<T> {
+  async transaction<T>(fn: (state: PapState, refreshCooldowns: RefreshCooldowns, prepareAsk: PrepareAsk) => T | Promise<T>): Promise<T> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const release = await lockfile.lock(this.root, { ...lockOptions, realpath: true });
     let key: Buffer | undefined;
@@ -194,15 +196,34 @@ export class PapStore {
       const bytes = await this.bytes(this.path);
       key = await this.key(bytes !== undefined);
       const state = bytes ? this.decodeState(bytes, key) : empty();
-      const refreshCooldowns = async (dispatch?: () => void) => {
+      const refreshCooldowns: RefreshCooldowns = async (dispatch, authorize) => {
         if (!dispatch) return this.mergeAskCooldowns(state, key!);
-        const unlock = await this.lockAskCooldowns();
-        try {
-          await this.mergeAskCooldowns(state, key!);
-          // No await between observing pending headers and starting the signer or transport.
-          this.mergePending(state, key!);
-          dispatch();
-        } finally { await unlock(); }
+        // Host checks may wait on a concurrent 429 commit. Never hold its lock
+        // during authorization, and discard the check if the lock is busy.
+        const { retries, minTimeout, maxTimeout } = lockOptions.retries;
+        for (let attempt = 0; ; attempt++) {
+          if (authorize) await authorize();
+          let unlock: () => void;
+          try {
+            unlock = lockfile.lockSync(this.askPath, { ...lockOptions, realpath: false, retries: 0 });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ELOCKED' || attempt >= retries) throw error;
+            await delay(Math.min(maxTimeout, minTimeout * 2 ** attempt));
+            continue;
+          }
+          try {
+            // No await from final authorization through the pending scan and handoff.
+            let committed: Buffer | undefined;
+            try { committed = readFileSync(this.askPath); }
+            catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new PapError('state_corrupt');
+            }
+            if (committed) this.merge(state, this.decrypt(committed, key!, 'ask-cooldowns'));
+            this.mergePending(state, key!);
+            dispatch();
+            return;
+          } finally { unlock(); }
+        }
       };
       await refreshCooldowns();
       const result = await fn(state, refreshCooldowns, resource => this.prepareAsk(key!, resource));

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import https from 'node:https';
+import lockfile from 'proper-lockfile';
 import type {ServerResponse} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -132,6 +133,72 @@ async function connectAskSdk(t:test.TestContext,transport:HttpTransport,idempote
   const {operationRef,askBinding}=value(await sdk.operations()).find((op:any)=>op.operationId==='ask_business');
   const request={operationRef,expectedAskBinding:askBinding,idempotencyKey,body:{query:'Does it fit?'}};
   return {f,sdk,value,request,operationRef,sessionRef};
+}
+
+for (const change of ['policy', 'lease', 'once grant', 'abort', 'unchanged'] as const) {
+  test('HTTPS rechecks '+change+' after DNS and a competing cooldown commit', {timeout:15000}, async t=>{
+    const {transport,idempotencyKey}=await askFixture(t);
+    const root=await mkdtemp(join(tmpdir(),'pap-dispatch-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',join(root,'key'),
+      '-out',join(root,'crt'),'-days','1','-subj','/CN=shop.example','-addext','subjectAltName=DNS:shop.example'],{stdio:'ignore'});
+    const ca=await readFile(join(root,'crt'));
+    const calls:string[]=[];
+    const server=https.createServer({key:await readFile(join(root,'key')),cert:ca},(req,res)=>{
+      req.resume();
+      assert(req.headers['poppy-session']);
+      calls.push(req.url!);
+      res.writeHead(200,{'content-type':'application/json'});
+      res.end('{}');
+    });
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
+    const address=server.address();
+    assert(address && typeof address!=='string');
+    const controller=new AbortController();
+    let released:Promise<void>|undefined;
+    const safe=new SafeHttpsTransport({ca,privateOrigins:[origin],portOverrides:{[origin]:address.port},
+      lookup:async()=>{
+        // Model another process committing a 429. Let DNS finish before revocation.
+        const unlock=await lockfile.lock(cooldowns,{realpath:false});
+        released=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
+          if(change==='policy') f.policy.set('read','deny');
+          if(change==='lease') f.host.active=false;
+          if(change==='once grant') f.consent.revoke();
+          if(change==='abort') controller.abort();
+          await unlock();
+        });
+        return [{address:'127.0.0.1',family:4}];
+      }});
+    const send=safe.request.bind(safe);
+    safe.request=(url,options,gate)=>url.endsWith('/api/cart')?send(url,options,gate):transport.request(url,options);
+    const {f,sdk,value,request}=await connectAskSdk(t,safe,idempotencyKey);
+    const dir=(await readdir(f.root)).find(name=>name.startsWith('identity-'));
+    assert(dir);
+    const cooldowns=join(f.root,dir,'pap-ask-cooldowns.enc');
+    const cart=value(await sdk.operations()).find((op:any)=>op.method==='POST'&&op.path==='/api/cart');
+    const write=change==='once grant'||change==='unchanged';
+    if(write) f.consent.approve();
+    const progress:string[]=[];
+    const result=await sdk.request(write?{operationRef:cart.operationRef,idempotencyKey,body:{sku:'shirt'}}:request,
+      controller.signal,phase=>progress.push(phase));
+    assert(released);
+    await released;
+    assert.equal(f.host.sessionCount,1);
+    assert.equal(f.consent.executions,write?1:0);
+    if(change==='unchanged'){
+      assert(result.ok);
+      assert.deepEqual(calls,['/api/cart']);
+      assert.deepEqual(progress,['request','response']);
+      return;
+    }
+    assert.deepEqual(calls,[]);
+    assert.deepEqual(progress,[]);
+    assert(!result.ok);
+    assert.equal(result.error.businessRequest,'not_sent');
+    assert.equal(result.error.code,({policy:'protocol_policy_changed',lease:'permission_denied',
+      'once grant':'grant_inactive',abort:'disconnected'})[change]);
+  });
 }
 
 for(const body of ['stalled','interrupted','busy store','pending DNS','response progress','response headers'] as const){
@@ -283,23 +350,13 @@ for (const shared of [true, false]) for (const phase of ['signing', 'HTTPS'] as 
       return entered;
     };
     if (phase==='signing') await slowKey();
-    else {
-      // Hold the final asynchronous read after DNS, with the actual dispatch
-      // lock already taken. Leave all previous cooldown checks intact.
-      const store=other.store as unknown as {mergeAskCooldowns(...args:unknown[]):Promise<void>};
-      const merge=store.mergeAskCooldowns.bind(store);
-      store.mergeAskCooldowns=async(...args)=>{
-        if (lookups===2) {
-          store.mergeAskCooldowns=merge;
-          await slowKey();
-        }
-        return merge(...args);
-      };
-    }
+    // Pause the final Host check after DNS. The 429 writer must publish
+    // before the check returns, even while the secret provider is stalled.
+    const assertConsent=async()=>{if(lookups===2) await slowKey();};
     const events:string[]=[];
     const next={...operation,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'};
     try {
-      await assert.rejects(other.dispatchPap(f.sessionRef,next,{...control,observeBusiness:event=>events.push(event)}),{code:'rate_limited'});
+      await assert.rejects(other.dispatchPap(f.sessionRef,next,{...control,assertConsent,observeBusiness:event=>events.push(event)}),{code:'rate_limited'});
       assert.deepEqual(events,[]);
       assert.equal(f.host.sessionCount,phase==='signing'?1:2);
       assert.equal(lookups,phase==='signing'?1:2);

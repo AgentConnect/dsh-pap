@@ -414,9 +414,15 @@ export class PapClient {
         // Same lock orders local disconnect/signout versus actual dispatch. No await between final CAS and HTTP start.
         let pending: Promise<HttpResponse> | undefined;
         const immediate = await this.store.transaction(async (current, refreshCooldowns, prepareAsk) => {
-          try { await lease.assertActive(); await dpopLease?.assertActive(); } catch { throw new PapError('permission_denied'); }
-          await control.assertConsent?.();
-          await refreshCooldowns();
+          const authorize = async () => {
+            requirePap(!controller.signal.aborted, 'disconnected');
+            await control.assertConsent?.();
+            try { await Promise.all([lease.assertActive(), dpopLease?.assertActive()]); }
+            catch { throw new PapError('permission_denied'); }
+          };
+          // Avoid resolving a destination after revocation. DNS and another
+          // process's 429 commit may both suspend us before the final check.
+          if (this.transport instanceof SafeHttpsTransport) await authorize();
           if (control.operationsApproval) requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
           allowed(current); requirePap(!controller.signal.aborted, 'disconnected');
           const currentSession = this.session(current, sessionRef);
@@ -434,7 +440,7 @@ export class PapClient {
             allowed(current); requirePap(!controller.signal.aborted, 'disconnected');
             attempted();
             start();
-          });
+          }, authorize);
           const request = { method, headers: sentHeaders, body: frozen.body, signal: controller.signal };
           if (publicAsk && this.transport instanceof SafeHttpsTransport) {
             // Retain the cross-process fence through DNS and actual dispatch, not model inference.
