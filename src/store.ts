@@ -93,12 +93,15 @@ export class PapStore {
       return state;
     } finally { key.fill(0); }
   }
-  // A shopping request can hold the main lock beyond its retry budget. Serialize only
-  // Ask writers here. Readers see either complete encrypted file via atomic rename.
+  // Never hold this lock during DNS or while waiting for a merchant response.
+  // It orders 429 commits and the final handoff to HTTPS across processes.
+  private lockAskCooldowns() {
+    return lockfile.lock(this.askPath, { ...lockOptions, realpath: false });
+  }
   async recordAskCooldown(resource: string, response: HttpResponse, receivedAt: number): Promise<void> {
     const key = await this.key(true);
     try {
-      const release = await lockfile.lock(this.askPath, { ...lockOptions, realpath: false });
+      const release = await this.lockAskCooldowns();
       try {
         const state = empty();
         await this.mergeAskCooldowns(state, key);
@@ -107,7 +110,7 @@ export class PapStore {
       } finally { await release(); }
     } finally { key.fill(0); }
   }
-  async transaction<T>(fn: (state: PapState, refreshCooldowns: () => Promise<void>) => T | Promise<T>): Promise<T> {
+  async transaction<T>(fn: (state: PapState, refreshCooldowns: (dispatch?: () => void) => Promise<void>) => T | Promise<T>): Promise<T> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const release = await lockfile.lock(this.root, { ...lockOptions, realpath: true });
     let key: Buffer | undefined;
@@ -115,7 +118,14 @@ export class PapStore {
       const bytes = await this.bytes(this.path);
       key = await this.key(bytes !== undefined);
       const state = bytes ? this.decodeState(bytes, key) : empty();
-      const refreshCooldowns = () => this.mergeAskCooldowns(state, key!);
+      const refreshCooldowns = async (dispatch?: () => void) => {
+        if (!dispatch) return this.mergeAskCooldowns(state, key!);
+        const unlock = await this.lockAskCooldowns();
+        try {
+          await this.mergeAskCooldowns(state, key!);
+          dispatch();
+        } finally { await unlock(); }
+      };
       await refreshCooldowns();
       const result = await fn(state, refreshCooldowns);
       state.generation++;

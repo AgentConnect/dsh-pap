@@ -97,23 +97,26 @@ async function resolveFakeIp(host: string, signal: AbortSignal): Promise<{ addre
   return resolved;
 }
 
+// The callback starts the request synchronously. Its response may arrive much later.
+type DispatchGate = (start: () => void) => Promise<void>;
+
 export class SafeHttpsTransport implements HttpTransport {
   private active = 0;
   constructor(private readonly options: SafeHttpsOptions = {}) {}
-  request(value: string, options: Parameters<HttpTransport['request']>[1] = {}): Promise<HttpResponse> {
-    return this.send(value, options, false);
+  request(value: string, options: Parameters<HttpTransport['request']>[1] = {}, gate?: DispatchGate): Promise<HttpResponse> {
+    return this.send(value, options, false, gate);
   }
 
-  requestOrderPdf(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>): Promise<HttpResponse> {
-    return this.send(value, options, true);
+  requestOrderPdf(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, gate?: DispatchGate): Promise<HttpResponse> {
+    return this.send(value, options, true, gate);
   }
 
   // Resolve the dispatch barrier only once the request has been handed to HTTPS.
-  requestAsk(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, dispatched: () => void) {
-    return this.send(value, options, false, dispatched);
+  requestAsk(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, dispatched: () => void, gate?: DispatchGate) {
+    return this.send(value, options, false, gate, dispatched);
   }
 
-  private async send(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, orderPdf: boolean, askDispatched?: () => void): Promise<HttpResponse> {
+  private async send(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, orderPdf: boolean, gate?: DispatchGate, askDispatched?: () => void): Promise<HttpResponse> {
     const url = httpsUrl(value);
     requirePap(url.href.length <= 8192 && Buffer.byteLength(options.body ?? '') <= (this.options.maxRequestBytes ?? 1024 * 1024), 'unsafe_destination');
     requirePap(Object.keys(options.headers ?? {}).length <= 64 && Object.entries(options.headers ?? {}).every(([key,value]) => key.length + value.length <= 131072 && !/[\r\n]/.test(key + value)), 'unsafe_destination');
@@ -143,7 +146,8 @@ export class SafeHttpsTransport implements HttpTransport {
       requirePap(!controller.signal.aborted && !options.signal?.aborted, 'request_uncertain');
       // Resolution is pinned to this connection. The HTTP stack never resolves the host again.
       const address = addresses[0]!;
-      return await new Promise<HttpResponse>((resolve, reject) => {
+      const launch = (resolve: (reply: HttpResponse) => void, reject: (reason: Error) => void) => {
+        requirePap(!controller.signal.aborted && !options.signal?.aborted, 'request_not_sent');
         const request = https.request(url, {
           method: options.method ?? 'GET', headers: { ...options.headers, host: url.host }, signal: controller.signal,
           ca: this.options.ca, agent: false,
@@ -179,6 +183,10 @@ export class SafeHttpsTransport implements HttpTransport {
         if (options.body !== undefined) request.write(options.body);
         request.end();
         askDispatched?.();
+      };
+      return await new Promise<HttpResponse>((resolve, reject) => {
+        if (gate) void gate(() => launch(resolve, reject)).catch(reject);
+        else launch(resolve, reject);
       });
     } finally {
       clearTimeout(timeout); options.signal?.removeEventListener('abort', abort); this.active--;

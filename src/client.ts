@@ -410,20 +410,36 @@ export class PapClient {
           requirePap(this.company(current, subject.companyRef).generation === company.generation && currentSession.generation === session.generation && current.delegations[subject.ref]?.generation === delegation.generation, 'state_conflict');
           if (grant) { this.assertAccountEpoch(current, subject, grant.accountSlot, grant.accountEpoch); requirePap(current.grants[grant.ref]?.generation === grant.generation && current.grants[grant.ref]?.status === 'active', 'state_conflict'); }
           control.captureSecrets?.([sessionJwt, sentHeaders.dpop, sentHeaders.authorization, grant?.accessToken, grant?.refreshToken, subject.userId, subject.agentId, session.sid].filter((value): value is string => Boolean(value)), grant ? { accessToken: grant.accessToken, refreshToken: grant.refreshToken, accessExpiresInMs: grant.expiresAt === undefined ? undefined : Math.max(0, grant.expiresAt - this.clock()) } : undefined);
-          control.observeBusiness?.('attempted');
-          businessAttempted = true;
+          const attempted = () => {
+            control.observeBusiness?.('attempted');
+            businessAttempted = true;
+          };
+          // A concurrent Ask can update the resource deadline while DNS is pending,
+          // even though the main transaction still protects the current session.
+          const dispatch = (start: () => void) => refreshCooldowns(() => {
+            if (control.operationsApproval) requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
+            allowed(current); requirePap(!controller.signal.aborted, 'disconnected');
+            attempted();
+            start();
+          });
           const request = { method, headers: sentHeaders, body: frozen.body, signal: controller.signal };
           if (publicAsk && this.transport instanceof SafeHttpsTransport) {
             // Retain the cross-process fence through DNS and actual dispatch, not model inference.
             let started!: () => void;
             const barrier = new Promise<void>(resolve => { started = resolve; });
-            pending = this.transport.requestAsk(url, request, started);
+            pending = this.transport.requestAsk(url, request, started, dispatch);
             await Promise.race([barrier, pending]);
             return;
           }
-          const response = orderPdf && method === 'GET' && isOrderPdfRoute(route) && this.transport instanceof SafeHttpsTransport
-            ? await this.transport.requestOrderPdf(url, request)
-            : await this.transport.request(url, request);
+          let response: HttpResponse;
+          if (this.transport instanceof SafeHttpsTransport) {
+            response = orderPdf && method === 'GET' && isOrderPdfRoute(route)
+              ? await this.transport.requestOrderPdf(url, request, dispatch)
+              : await this.transport.request(url, request, dispatch);
+          } else {
+            attempted();
+            response = await this.transport.request(url, request);
+          }
           control.observeBusiness?.('response',response.status);
           if (response.status === 429) recordCooldown(current, cooldownKey, response, this.clock());
           return response;

@@ -131,7 +131,7 @@ async function connectAskSdk(t:test.TestContext,safe:SafeHttpsTransport,idempote
   return {f,sdk,value,request,operationRef,sessionRef};
 }
 
-for(const body of ['stalled','interrupted','busy store'] as const){
+for(const body of ['stalled','interrupted','busy store','pending DNS'] as const){
   test('HTTPS Ask honors Retry-After with '+body,async t=>{
     const {transport,idempotencyKey}=await askFixture(t);
     const root=await mkdtemp(join(tmpdir(),'pap-ask-429-'));
@@ -153,7 +153,7 @@ for(const body of ['stalled','interrupted','busy store'] as const){
       }
       assert.equal(req.url,'/common/v1/ask');
       if(++sends>1) return res.end('{}');
-      if(body==='busy store') return receiveAsk(res);
+      if(body==='busy store'||body==='pending DNS') return receiveAsk(res);
       res.writeHead(429,{'retry-after':'60','content-type':'application/json'});
       // Never send the final chunk. A broken error body must not undo the header.
       res.write('{"answer":',()=>{if(body==='interrupted') res.destroy();});
@@ -162,8 +162,19 @@ for(const body of ['stalled','interrupted','busy store'] as const){
     t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
     const address=server.address();
     assert(address && typeof address!=='string');
+    let lookups=0;
+    let firstResult:Promise<unknown>;
     const safe=new SafeHttpsTransport({ca,timeoutMs:body==='busy store'?10000:2500,privateOrigins:[origin],
-      portOverrides:{[origin]:address.port},lookup:async()=>[{address:'127.0.0.1',family:4}]});
+      portOverrides:{[origin]:address.port},lookup:async()=>{
+        if(body==='pending DNS'&&++lookups===2){
+          // The first 429 is durable before the second request can open a socket.
+          const held=await firstAsk;
+          held.writeHead(429,{'retry-after':'60'});
+          held.end('{}');
+          await firstResult;
+        }
+        return [{address:'127.0.0.1',family:4}];
+      }});
     // Keep discovery local and drive signed business requests through HTTPS.
     const send=safe.request.bind(safe);
     Object.assign(safe,{request:(url:string,options:Parameters<typeof send>[1])=>
@@ -171,6 +182,14 @@ for(const body of ['stalled','interrupted','busy store'] as const){
     const {sdk,request,value}=await connectAskSdk(t,safe,idempotencyKey);
     const catalog=value(await sdk.operations()).find((op:any)=>op.operationId==='search_catalog');
     const pending=sdk.request(request);
+    firstResult=pending;
+    const progress:string[]=[];
+    const retry=()=>sdk.request({...request,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'},undefined,phase=>progress.push(phase));
+    let resolving;
+    if(body==='pending DNS'){
+      await Promise.race([firstAsk,pending]);
+      resolving=retry();
+    }
     let shopping;
     if(body==='busy store'){
       await Promise.race([firstAsk,pending]);
@@ -178,7 +197,7 @@ for(const body of ['stalled','interrupted','busy store'] as const){
     }
     const result=await pending;
     // A retry must be rejected while shopping is still holding the main lock.
-    const next=await sdk.request({...request,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'});
+    const next=await (resolving??retry());
     finishShopping?.();
     if(shopping) assert((await shopping).ok);
     assert(!result.ok);
@@ -187,6 +206,8 @@ for(const body of ['stalled','interrupted','busy store'] as const){
     assert.equal(result.error.httpStatus,429);
     assert(Number(result.error.retryAfterSeconds)>1);
     assert.equal(sends,1);
+    if(body==='pending DNS') assert.equal(lookups,2);
+    assert(!progress.includes('request'));
     assert(!next.ok && next.error.code==='rate_limited' && next.error.businessRequest==='not_sent');
     assert(Number(next.error.retryAfterSeconds)>0 && Number(next.error.retryAfterSeconds)<=Number(result.error.retryAfterSeconds));
   });
