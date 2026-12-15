@@ -113,7 +113,7 @@ export class SafeHttpsTransport implements HttpTransport {
     return this.send(value, options, false, dispatched);
   }
 
-  private async send(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, orderPdf: boolean, dispatched?: () => void): Promise<HttpResponse> {
+  private async send(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, orderPdf: boolean, askDispatched?: () => void): Promise<HttpResponse> {
     const url = httpsUrl(value);
     requirePap(url.href.length <= 8192 && Buffer.byteLength(options.body ?? '') <= (this.options.maxRequestBytes ?? 1024 * 1024), 'unsafe_destination');
     requirePap(Object.keys(options.headers ?? {}).length <= 64 && Object.entries(options.headers ?? {}).every(([key,value]) => key.length + value.length <= 131072 && !/[\r\n]/.test(key + value)), 'unsafe_destination');
@@ -153,6 +153,18 @@ export class SafeHttpsTransport implements HttpTransport {
             else callback(null, address.address, address.family);
           }) as never,
         }, response => {
+          const finish = (body: Buffer) => resolve({
+            status: response.statusCode ?? 0, body, url: url.href,
+            headers: Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key, Array.isArray(value) ? value.join(', ') : value ?? ''])),
+          });
+          response.on('error', () => reject(new PapError('request_uncertain')));
+          // Ask never delivers a 429 body. Make the cooldown effective even if
+          // the merchant stalls or disconnects after sending Retry-After.
+          if (askDispatched && response.statusCode === 429) {
+            finish(Buffer.alloc(0));
+            response.destroy();
+            return;
+          }
           const maxBytes = orderPdf && response.statusCode === 200 && response.headers['content-type']?.split(';')[0] === 'application/pdf'
             ? orderPdfMaxBytes : this.options.maxBytes ?? 1024 * 1024;
           const chunks: Buffer[] = []; let bytes = 0;
@@ -161,16 +173,12 @@ export class SafeHttpsTransport implements HttpTransport {
             if (bytes > maxBytes) { response.destroy(); reject(new PapError('request_uncertain')); }
             else chunks.push(chunk);
           });
-          response.on('error', () => reject(new PapError('request_uncertain')));
-          response.on('end', () => resolve({
-            status: response.statusCode ?? 0, body: Buffer.concat(chunks), url: url.href,
-            headers: Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key, Array.isArray(value) ? value.join(', ') : value ?? ''])),
-          }));
+          response.on('end', () => finish(Buffer.concat(chunks)));
         });
         request.on('error', () => reject(new PapError('request_uncertain')));
         if (options.body !== undefined) request.write(options.body);
         request.end();
-        dispatched?.();
+        askDispatched?.();
       });
     } finally {
       clearTimeout(timeout); options.signal?.removeEventListener('abort', abort); this.active--;

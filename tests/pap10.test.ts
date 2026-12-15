@@ -1,7 +1,9 @@
 import test from 'node:test';
 import {fixture as productFixture} from './helpers/product-fixture.js';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {execFileSync} from 'node:child_process';
+import https from 'node:https';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {PapDiscovery} from '../src/discovery.js';
@@ -114,6 +116,57 @@ for(const change of ['same discovery','new metadata','parallel cooldown'] as con
   });
 }
 
+async function connectAskSdk(t:test.TestContext,safe:SafeHttpsTransport,idempotencyKey:string){
+  const f=await productFixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport:safe,ucpPlatformProfileUrl:platformUrl});
+  const context=[...f.loader.entries()].find(entry=>entry.options.name==='example/shop')!.fiber!.ctx;
+  const sdk=f.service.acquireBusiness(context);
+  const value=(r:{ok:boolean;value?:unknown})=>{assert(r.ok);return r.value as any;};
+  value(await sdk.connect('shop.example'));
+  const {sessionRef}=value(await f.manager.status()).sessions[0];
+  const {operationRef,askBinding}=value(await sdk.operations()).find((op:any)=>op.operationId==='ask_business');
+  const request={operationRef,expectedAskBinding:askBinding,idempotencyKey,body:{query:'Does it fit?'}};
+  return {f,sdk,value,request,operationRef,sessionRef};
+}
+
+for(const body of ['stalled','interrupted'] as const){
+  test('HTTPS Ask honors Retry-After with '+body+' response body',async t=>{
+    const {transport,idempotencyKey}=await askFixture(t);
+    const root=await mkdtemp(join(tmpdir(),'pap-ask-429-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',join(root,'key'),
+      '-out',join(root,'crt'),'-days','1','-subj','/CN=shop.example','-addext','subjectAltName=DNS:shop.example'],{stdio:'ignore'});
+    const ca=await readFile(join(root,'crt'));
+    let sends=0;
+    const server=https.createServer({key:await readFile(join(root,'key')),cert:ca},(req,res)=>{
+      assert.equal(req.url,'/common/v1/ask');
+      req.resume();
+      if(++sends>1) return res.end('{}');
+      res.writeHead(429,{'retry-after':'60','content-type':'application/json'});
+      // Never send the final chunk. A broken error body must not undo the header.
+      res.write('{"answer":',()=>{if(body==='interrupted') res.destroy();});
+    });
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
+    const address=server.address();
+    assert(address && typeof address!=='string');
+    const safe=new SafeHttpsTransport({ca,timeoutMs:2500,privateOrigins:[origin],
+      portOverrides:{[origin]:address.port},lookup:async()=>[{address:'127.0.0.1',family:4}]});
+    // Keep discovery local and drive the actual signed Ask through HTTPS.
+    Object.assign(safe,{request:transport.request.bind(transport)});
+    const {sdk,request}=await connectAskSdk(t,safe,idempotencyKey);
+    const result=await sdk.request(request);
+    const next=await sdk.request({...request,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'});
+    assert(!result.ok);
+    assert.equal(result.error.code,'rate_limited');
+    assert.equal(result.error.businessRequest,'response_received');
+    assert.equal(result.error.httpStatus,429);
+    assert(Number(result.error.retryAfterSeconds)>1);
+    assert.equal(sends,1);
+    assert(!next.ok && next.error.code==='rate_limited' && next.error.businessRequest==='not_sent');
+    assert(Number(next.error.retryAfterSeconds)>0 && Number(next.error.retryAfterSeconds)<=Number(result.error.retryAfterSeconds));
+  });
+}
+
 test('revoking Ask in flight keeps the received 429 and blocks dispatch after reauthorization', async t=>{
   const {transport,idempotencyKey}=await askFixture(t);
   const safe=new SafeHttpsTransport();
@@ -128,14 +181,7 @@ test('revoking Ask in flight keeps the received 429 and blocks dispatch after re
       }
       return jsonResponse(url,{answer:{plain:'unexpected retry'}});
     }});
-  const f=await productFixture(t,{autoConnect:true,businessConsumers:['example/shop'],transport:safe,ucpPlatformProfileUrl:platformUrl});
-  const context=[...f.loader.entries()].find(entry=>entry.options.name==='example/shop')!.fiber!.ctx;
-  const sdk=f.service.acquireBusiness(context);
-  const value=(r:{ok:boolean;value?:unknown})=>{assert(r.ok);return r.value as any;};
-  value(await sdk.connect('shop.example'));
-  const {sessionRef}=value(await f.manager.status()).sessions[0];
-  const {operationRef,askBinding}=value(await sdk.operations()).find((op:any)=>op.operationId==='ask_business');
-  const request={operationRef,expectedAskBinding:askBinding,idempotencyKey,body:{query:'Does it fit?'}};
+  const {f,sdk,value,request,operationRef,sessionRef}=await connectAskSdk(t,safe,idempotencyKey);
   const denied=await sdk.request(request);
   assert(!denied.ok && denied.error.code==='permission_denied');
   assert(!JSON.stringify(denied).includes('withheld'));
