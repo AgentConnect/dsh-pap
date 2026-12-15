@@ -131,7 +131,7 @@ async function connectAskSdk(t:test.TestContext,safe:SafeHttpsTransport,idempote
   return {f,sdk,value,request,operationRef,sessionRef};
 }
 
-for(const body of ['stalled','interrupted','busy store','pending DNS'] as const){
+for(const body of ['stalled','interrupted','busy store','pending DNS','response progress','response headers'] as const){
   test('HTTPS Ask honors Retry-After with '+body,async t=>{
     const {transport,idempotencyKey}=await askFixture(t);
     const root=await mkdtemp(join(tmpdir(),'pap-ask-429-'));
@@ -139,6 +139,9 @@ for(const body of ['stalled','interrupted','busy store','pending DNS'] as const)
     execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',join(root,'key'),
       '-out',join(root,'crt'),'-days','1','-subj','/CN=shop.example','-addext','subjectAltName=DNS:shop.example'],{stdio:'ignore'});
     const ca=await readFile(join(root,'crt'));
+    const overlap=body==='pending DNS'||body==='response progress'||body==='response headers';
+    let observed!:()=>void;
+    const received=new Promise<void>(resolve=>{observed=resolve;});
     let sends=0;
     let receiveAsk!: (response:ServerResponse)=>void;
     const firstAsk=new Promise<ServerResponse>(resolve=>{receiveAsk=resolve;});
@@ -153,7 +156,7 @@ for(const body of ['stalled','interrupted','busy store','pending DNS'] as const)
       }
       assert.equal(req.url,'/common/v1/ask');
       if(++sends>1) return res.end('{}');
-      if(body==='busy store'||body==='pending DNS') return receiveAsk(res);
+      if(body==='busy store'||overlap) return receiveAsk(res);
       res.writeHead(429,{'retry-after':'60','content-type':'application/json'});
       // Never send the final chunk. A broken error body must not undo the header.
       res.write('{"answer":',()=>{if(body==='interrupted') res.destroy();});
@@ -166,12 +169,12 @@ for(const body of ['stalled','interrupted','busy store','pending DNS'] as const)
     let firstResult:Promise<unknown>;
     const safe=new SafeHttpsTransport({ca,timeoutMs:body==='busy store'?10000:2500,privateOrigins:[origin],
       portOverrides:{[origin]:address.port},lookup:async()=>{
-        if(body==='pending DNS'&&++lookups===2){
-          // The first 429 is durable before the second request can open a socket.
+        if(overlap&&++lookups===2){
+          // Release DNS at the transport, SDK progress, or completed-call boundary.
           const held=await firstAsk;
           held.writeHead(429,{'retry-after':'60'});
           held.end('{}');
-          await firstResult;
+          await (body==='pending DNS'?firstResult:received);
         }
         return [{address:'127.0.0.1',family:4}];
       }});
@@ -181,12 +184,23 @@ for(const body of ['stalled','interrupted','busy store','pending DNS'] as const)
       url.endsWith('/catalog/search')?send(url,options):transport.request(url,options)});
     const {sdk,request,value}=await connectAskSdk(t,safe,idempotencyKey);
     const catalog=value(await sdk.operations()).find((op:any)=>op.operationId==='search_catalog');
-    const pending=sdk.request(request);
+    if(body==='response headers'){
+      // Observe the actual HTTPS result independently of SDK progress or persistence.
+      const ask=safe.requestAsk.bind(safe);
+      safe.requestAsk=(...args)=>{
+        const response=ask(...args);
+        void response.then(r=>{if(r.status===429)observed();},()=>{});
+        return response;
+      };
+    }
+    const pending=sdk.request(request,undefined,phase=>{
+      if(body==='response progress'&&phase==='response')observed();
+    });
     firstResult=pending;
     const progress:string[]=[];
     const retry=()=>sdk.request({...request,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'},undefined,phase=>progress.push(phase));
     let resolving;
-    if(body==='pending DNS'){
+    if(overlap){
       await Promise.race([firstAsk,pending]);
       resolving=retry();
     }
@@ -206,7 +220,7 @@ for(const body of ['stalled','interrupted','busy store','pending DNS'] as const)
     assert.equal(result.error.httpStatus,429);
     assert(Number(result.error.retryAfterSeconds)>1);
     assert.equal(sends,1);
-    if(body==='pending DNS') assert.equal(lookups,2);
+    if(overlap) assert.equal(lookups,2);
     assert(!progress.includes('request'));
     assert(!next.ok && next.error.code==='rate_limited' && next.error.businessRequest==='not_sent');
     assert(Number(next.error.retryAfterSeconds)>0 && Number(next.error.retryAfterSeconds)<=Number(result.error.retryAfterSeconds));

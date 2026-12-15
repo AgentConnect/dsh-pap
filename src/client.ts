@@ -427,7 +427,16 @@ export class PapClient {
             // Retain the cross-process fence through DNS and actual dispatch, not model inference.
             let started!: () => void;
             const barrier = new Promise<void>(resolve => { started = resolve; });
-            pending = this.transport.requestAsk(url, request, started, dispatch);
+            pending = this.transport.requestAsk(url, request, started, dispatch).then(async answer => {
+              // Register the deadline when HTTPS sees the headers, even if the
+              // dispatch transaction has not finished saving its own state.
+              try {
+                if (answer.status === 429) await this.store.recordAskCooldown(cooldownKey, answer, this.clock());
+              } finally {
+                control.observeBusiness?.('response',answer.status);
+              }
+              return answer;
+            });
             await Promise.race([barrier, pending]);
             return;
           }
@@ -446,7 +455,6 @@ export class PapClient {
         });
         if (pending) {
           const answer = await pending;
-          control.observeBusiness?.('response',answer.status);
           const validateDelivery = async (current: PapState) => {
             // A parallel 429 gates new dispatches, not a response already in flight.
             assertActive(current);
@@ -463,7 +471,6 @@ export class PapClient {
             return answer;
           };
           if (answer.status === 429) {
-            await this.store.recordAskCooldown(cooldownKey, answer, this.clock());
             const current = await this.store.askSnapshot();
             await validateDelivery(current);
             throw cooldownError(current, cooldownKey, this.clock());

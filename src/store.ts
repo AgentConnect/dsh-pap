@@ -16,6 +16,7 @@ const lockOptions = { stale: 30000, update: 5000, retries: { retries: 80, minTim
 export class PapStore {
   private readonly path: string;
   private readonly askPath: string;
+  private readonly pendingAskCooldowns = new Set<(state: PapState) => void>();
   constructor(readonly root: string, private readonly secrets: HostSecretStore, private readonly namespace: string) {
     this.path = join(root, 'pap-state.enc');
     this.askPath = join(root, 'pap-ask-cooldowns.enc');
@@ -99,16 +100,21 @@ export class PapStore {
     return lockfile.lock(this.askPath, { ...lockOptions, realpath: false });
   }
   async recordAskCooldown(resource: string, response: HttpResponse, receivedAt: number): Promise<void> {
-    const key = await this.key(true);
+    // Order this write before any asynchronous key retrieval. A local handoff
+    // may already own the lock and still be reading the previous file.
+    const apply = (state: PapState) => recordCooldown(state, resource, response, receivedAt);
+    this.pendingAskCooldowns.add(apply);
     try {
       const release = await this.lockAskCooldowns();
+      let key: Buffer | undefined;
       try {
+        key = await this.key(true);
         const state = empty();
         await this.mergeAskCooldowns(state, key);
-        recordCooldown(state, resource, response, receivedAt);
+        apply(state);
         await this.save('ask-cooldowns', key, state.cooldowns);
-      } finally { await release(); }
-    } finally { key.fill(0); }
+      } finally { key?.fill(0); await release(); }
+    } finally { this.pendingAskCooldowns.delete(apply); }
   }
   async transaction<T>(fn: (state: PapState, refreshCooldowns: (dispatch?: () => void) => Promise<void>) => T | Promise<T>): Promise<T> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
@@ -123,6 +129,8 @@ export class PapStore {
         const unlock = await this.lockAskCooldowns();
         try {
           await this.mergeAskCooldowns(state, key!);
+          // No await between observing pending response headers and HTTPS.
+          for (const apply of this.pendingAskCooldowns) apply(state);
           dispatch();
         } finally { await unlock(); }
       };
