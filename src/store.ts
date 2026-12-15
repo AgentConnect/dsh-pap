@@ -1,4 +1,5 @@
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import lockfile from 'proper-lockfile';
@@ -12,14 +13,19 @@ const empty = (): PapState => ({ schemaVersion: 1, generation: 0, companies: {},
 
 const lockOptions = { stale: 30000, update: 5000, retries: { retries: 80, minTimeout: 10, maxTimeout: 100 } };
 
+type RecordAsk = (response: HttpResponse, receivedAt: number) => Promise<void>;
+type PrepareAsk = (resource: string) => RecordAsk;
+type FileKind = 'state' | 'ask-cooldowns' | 'ask-pending';
+
 /** Encrypted, cross-process serialized transactions. The master key stays in Host secret storage. */
 export class PapStore {
   private readonly path: string;
   private readonly askPath: string;
-  private readonly pendingAskCooldowns = new Set<(state: PapState) => void>();
+  private readonly pendingPath: string;
   constructor(readonly root: string, private readonly secrets: HostSecretStore, private readonly namespace: string) {
     this.path = join(root, 'pap-state.enc');
     this.askPath = join(root, 'pap-ask-cooldowns.enc');
+    this.pendingPath = join(root, 'pap-ask-pending');
   }
   private async key(existing: boolean): Promise<Buffer> {
     try {
@@ -33,7 +39,7 @@ export class PapStore {
     try { return await readFile(path); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new PapError('state_corrupt'); }
   }
-  private decrypt(bytes: Buffer, key: Buffer, kind: 'state' | 'ask-cooldowns') {
+  private decrypt(bytes: Buffer, key: Buffer, kind: FileKind) {
     try {
       requirePap(bytes.length > 33 && bytes.subarray(0, 5).toString() === 'PAP01', 'state_corrupt');
       const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(5, 17));
@@ -42,14 +48,20 @@ export class PapStore {
       return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(33)), decipher.final()]).toString());
     } catch { throw new PapError('state_corrupt'); }
   }
-  private async save(kind: 'state' | 'ask-cooldowns', key: Buffer, value: PapState | PapState['cooldowns']) {
+  private sealer(kind: FileKind, key: Buffer) {
     const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', key, iv);
     cipher.setAAD(Buffer.from(`pap-${kind}/1/${this.namespace}`));
-    const encrypted = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
+    return (value: PapState | PapState['cooldowns']) => {
+      const encrypted = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
+      return Buffer.concat([Buffer.from('PAP01'), iv, cipher.getAuthTag(), encrypted]);
+    };
+  }
+  private async save(kind: 'state' | 'ask-cooldowns', key: Buffer, value: PapState | PapState['cooldowns']) {
+    const bytes = this.sealer(kind, key)(value);
     const temp = join(this.root, `.pap-${randomBytes(12).toString('hex')}.tmp`);
     try {
       const file = await open(temp, 'wx', 0o600);
-      try { await file.writeFile(Buffer.concat([Buffer.from('PAP01'), iv, cipher.getAuthTag(), encrypted])); await file.sync(); } finally { await file.close(); }
+      try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
       await rename(temp, kind === 'state' ? this.path : this.askPath);
       await syncDirectory(this.root);
     } finally { await rm(temp, { force: true }); }
@@ -74,14 +86,67 @@ export class PapStore {
       return state;
     } catch { throw new PapError('state_corrupt'); }
   }
-  private async mergeAskCooldowns(state: PapState, key: Buffer) {
-    const bytes = await this.bytes(this.askPath);
-    if (!bytes) return;
-    const records: PapState['cooldowns'] = this.decrypt(bytes, key, 'ask-cooldowns');
+  private merge(state: PapState, records: PapState['cooldowns']) {
     for (const [resource, record] of Object.entries(records)) {
       const current = state.cooldowns[resource];
-      if (!current || BigInt(record.notBeforeMs) > BigInt(current.notBeforeMs)) state.cooldowns[resource] = record;
+      if (!current) state.cooldowns[resource] = record;
+      else if (BigInt(record.notBeforeMs) > BigInt(current.notBeforeMs)) {
+        state.cooldowns[resource] = { ...record, generation: Math.max(record.generation, current.generation + 1) };
+      }
     }
+  }
+  private async mergeAskCooldowns(state: PapState, key: Buffer) {
+    const bytes = await this.bytes(this.askPath);
+    if (bytes) this.merge(state, this.decrypt(bytes, key, 'ask-cooldowns'));
+  }
+  private pendingKey(key: Buffer) {
+    return createHmac('sha256', key).update(`pap-ask-pending/1/${this.namespace}`).digest();
+  }
+  // A one-use cipher survives dispatch, never the store key. Publish before
+  // waiting for the key provider or the lock held by another process's handoff.
+  private prepareAsk(key: Buffer, resource: string): RecordAsk {
+    const derived = this.pendingKey(key);
+    try {
+      const seal = this.sealer('ask-pending', derived);
+      return (response, at) => this.recordAskCooldown(resource, response, at, seal);
+    } finally { derived.fill(0); }
+  }
+  private publishPending(bytes: Buffer) {
+    mkdirSync(this.pendingPath, { recursive: true, mode: 0o700 });
+    const path = join(this.pendingPath, randomBytes(16).toString('hex'));
+    try {
+      writeFileSync(path + '.tmp', bytes, { flag: 'wx', mode: 0o600 });
+      renameSync(path + '.tmp', path + '.enc');
+    } catch (error) { rmSync(path + '.tmp', { force: true }); throw error; }
+  }
+  // Scan only the pending directory at the final handoff, never the full store.
+  // Failed or interrupted commits stay readable until a successful merge.
+  private pendingFiles(): string[] {
+    let names: string[];
+    try { names = readdirSync(this.pendingPath); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw new PapError('state_corrupt');
+    }
+    return names.filter(name => name.endsWith('.enc')).map(name => join(this.pendingPath, name));
+  }
+  private mergePending(state: PapState, key: Buffer): string[] {
+    const paths = this.pendingFiles();
+    if (!paths.length) return paths;
+    const derived = this.pendingKey(key);
+    try {
+      for (const path of paths) {
+        let bytes: Buffer;
+        try { bytes = readFileSync(path); }
+        catch (error) {
+          // An unlocked rejection snapshot reads the committed file next.
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw new PapError('state_corrupt');
+        }
+        this.merge(state, this.decrypt(bytes, derived, 'ask-pending'));
+      }
+      return paths;
+    } finally { derived.fill(0); }
   }
   // Only for rejecting a request. Sending or delivering business data still requires the main lock.
   async askSnapshot(): Promise<PapState> {
@@ -90,6 +155,7 @@ export class PapStore {
       const bytes = await this.bytes(this.path);
       requirePap(bytes, 'state_corrupt');
       const state = this.decodeState(bytes, key);
+      this.mergePending(state, key);
       await this.mergeAskCooldowns(state, key);
       return state;
     } finally { key.fill(0); }
@@ -99,24 +165,28 @@ export class PapStore {
   private lockAskCooldowns() {
     return lockfile.lock(this.askPath, { ...lockOptions, realpath: false });
   }
-  async recordAskCooldown(resource: string, response: HttpResponse, receivedAt: number): Promise<void> {
-    // Order this write before any asynchronous key retrieval. A local handoff
-    // may already own the lock and still be reading the previous file.
-    const apply = (state: PapState) => recordCooldown(state, resource, response, receivedAt);
-    this.pendingAskCooldowns.add(apply);
+  private async recordAskCooldown(resource: string, response: HttpResponse, receivedAt: number,
+                                  seal: (records: PapState['cooldowns']) => Buffer): Promise<void> {
+    const state = empty();
+    recordCooldown(state, resource, response, receivedAt);
+    this.publishPending(seal(state.cooldowns));
+    await this.commitCooldowns();
+  }
+  private async commitCooldowns() {
+    const state = empty();
+    const key = await this.key(true);
     try {
       const release = await this.lockAskCooldowns();
-      let key: Buffer | undefined;
       try {
-        key = await this.key(true);
-        const state = empty();
         await this.mergeAskCooldowns(state, key);
-        apply(state);
+        const paths = this.mergePending(state, key);
+        if (!paths.length) return;
         await this.save('ask-cooldowns', key, state.cooldowns);
-      } finally { key?.fill(0); await release(); }
-    } finally { this.pendingAskCooldowns.delete(apply); }
+        for (const path of paths) await rm(path, { force: true });
+      } finally { await release(); }
+    } finally { key.fill(0); }
   }
-  async transaction<T>(fn: (state: PapState, refreshCooldowns: (dispatch?: () => void) => Promise<void>) => T | Promise<T>): Promise<T> {
+  async transaction<T>(fn: (state: PapState, refreshCooldowns: (dispatch?: () => void) => Promise<void>, prepareAsk: PrepareAsk) => T | Promise<T>): Promise<T> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const release = await lockfile.lock(this.root, { ...lockOptions, realpath: true });
     let key: Buffer | undefined;
@@ -129,13 +199,13 @@ export class PapStore {
         const unlock = await this.lockAskCooldowns();
         try {
           await this.mergeAskCooldowns(state, key!);
-          // No await between observing pending response headers and HTTPS.
-          for (const apply of this.pendingAskCooldowns) apply(state);
+          // No await between observing pending headers and starting the signer or transport.
+          this.mergePending(state, key!);
           dispatch();
         } finally { await unlock(); }
       };
       await refreshCooldowns();
-      const result = await fn(state, refreshCooldowns);
+      const result = await fn(state, refreshCooldowns, resource => this.prepareAsk(key!, resource));
       state.generation++;
       await this.save('state', key, state);
       return structuredClone(result);
@@ -147,5 +217,7 @@ export class PapStore {
       for (const grant of Object.values(state.grants)) if (grant.status === 'refreshing') { grant.status = 'uncertain'; grant.generation++; }
       for (const tx of Object.values(state.transactions)) if (tx.status === 'exchanging') tx.status = 'failed';
     });
+    // Fold interrupted writes into the canonical file even without a new 429.
+    if (this.pendingFiles().length) await this.commitCooldowns();
   }
 }

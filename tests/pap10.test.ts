@@ -1,7 +1,7 @@
 import test from 'node:test';
 import {fixture as productFixture} from './helpers/product-fixture.js';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import https from 'node:https';
 import type {ServerResponse} from 'node:http';
@@ -32,9 +32,11 @@ function fixture(protocolVersion='1.0'){
 }
 async function setup(t:test.TestContext,transport=fixture()){
   const root=await mkdtemp(join(tmpdir(),'pap10-unit-'));t.after(()=>rm(root,{recursive:true,force:true}));
-  const client=new PapClient({stateRoot:root,binding,identityHost:new FixtureHost(),secretStore:secrets,ucpPlatformProfileUrl:platformUrl,callbackHandoff:{register:async()=>({callbackRef:'fixture'}),collect:async()=>({})}},transport);
+  const host=new FixtureHost();
+  const options={stateRoot:root,binding,identityHost:host,secretStore:{...secrets},ucpPlatformProfileUrl:platformUrl,callbackHandoff:{register:async()=>({callbackRef:'fixture'}),collect:async()=>({})}};
+  const client=new PapClient(options,transport);
   const company=await client.resolvePapCompany('shop.example');const subject=await client.getOrCreatePapUser(company.companyRef);const session=await client.openPapSession(subject.subjectRef);
-  return {client,transport,...company,...subject,...session};
+  return {client,transport,host,options,...company,...subject,...session};
 }
 test('PAP 1.0 discovery negotiates the configured product profile',async()=>{
   const transport=fixture();const company=await new PapDiscovery(transport,()=>Date.now(),platformUrl).resolve('shop.example');
@@ -44,7 +46,7 @@ test('PAP 1.0 discovery negotiates the configured product profile',async()=>{
   assert(!isUcpRead({...company.routes.find(r=>r.operationId==='create_cart')!,policyEvidence:{hasRequestBody:true,declaredEffect:'read'}}));
   const plain=await new PapDiscovery(transport).resolve('shop.example');assert.equal(plain.protocolVersion,'1.0');assert(!plain.ucp);assert(!plain.routes.some(r=>r.channel==='ucp'));
 });
-async function askFixture(t:test.TestContext){
+async function askFixture(t:test.TestContext,sharedResource=false){
   const endpoint=`${origin}/common/v1`,path=endpoint+'/ask',ask='dev.ucp.common.ask',common='dev.ucp.common';
   const platform=profile();
   Object.assign(platform.ucp.services,{[common]:[{version:UCP_VERSION,transport:'rest'}]});
@@ -56,7 +58,7 @@ async function askFixture(t:test.TestContext){
   transport.override=(url,options)=>{
     if(url===platformUrl)return jsonResponse(url,platform);
     if(url===`${origin}/.well-known/ucp`)return jsonResponse(url,business);
-    if(url===`${origin}/.well-known/oauth-protected-resource/common/v1`)return jsonResponse(url,{resource:endpoint});
+    if(url===`${origin}/.well-known/oauth-protected-resource/common/v1` && !sharedResource)return jsonResponse(url,{resource:endpoint});
     if(url===path)return jsonResponse(url,{answer:{plain:'Size up once.'}});
     return previous(url,options);
   };
@@ -65,7 +67,7 @@ async function askFixture(t:test.TestContext){
   const route=company.routes.find(value=>value.operationId==='ask_business')!;
   assert(isUcpRead(route));
   assert.equal(route.template,path);
-  assert.equal(route.resource,endpoint);
+  assert.equal(route.resource,sharedResource?origin:endpoint);
   assert.equal(company.routes.find(value=>value.operationId==='search_catalog')?.template,`${origin}/ucp/v1/catalog/search`);
   const idempotencyKey='54fdf38e-2454-4db9-bade-f569caa338a9';
   const body=JSON.stringify({query:'Does it fit?',ids:['product-1']});
@@ -227,6 +229,141 @@ for(const body of ['stalled','interrupted','busy store','pending DNS','response 
   });
 }
 
+function childCannotAsk(stateRoot:string,sessionRef:string,operation:unknown){
+  const result=execFileSync(process.execPath,['--import','tsx',fileURLToPath(new URL('./helpers/cooldown-child.ts',import.meta.url))],{
+    input:JSON.stringify({stateRoot,binding,master:secretKey.toString('base64url'),sessionRef,operation}),encoding:'utf8',timeout:8000,
+  });
+  const observed=JSON.parse(result);
+  assert.equal(observed.code,'rate_limited');
+  assert.equal(observed.signerCalls,0);
+  assert.equal(observed.networkCalls,0);
+}
+
+for (const shared of [true, false]) for (const phase of ['signing', 'HTTPS'] as const) {
+  test(`Ask 429 during ${phase} admission, same client=${shared}`, {timeout:15000}, async t => {
+    const {f,company,route,operation}=await askFixture(t);
+    const root=f.client.store.root;
+    execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',join(root,'key'),
+      '-out',join(root,'crt'),'-days','1','-subj','/CN=shop.example','-addext','subjectAltName=DNS:shop.example'],{stdio:'ignore'});
+    const ca=await readFile(join(root,'crt'));
+    let sends=0,lookups=0;
+    let first!:(response:ServerResponse)=>void;
+    const received=new Promise<ServerResponse>(resolve=>{first=resolve;});
+    const server=https.createServer({key:await readFile(join(root,'key')),cert:ca},(req,res)=>{
+      req.resume();
+      assert.equal(req.url,'/common/v1/ask');
+      if(++sends===1) first(res);
+      else res.end('{}');
+    });
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
+    const address=server.address();
+    assert(address && typeof address!=='string');
+    const safe=new SafeHttpsTransport({ca,privateOrigins:[origin],portOverrides:{[origin]:address.port},
+      lookup:async()=>{lookups++;return [{address:'127.0.0.1',family:4}];}});
+    Object.assign(f.client,{transport:safe});
+    const other=shared?f.client:new PapClient(f.options,safe);
+    const control={operationRef:operationRef(company,route)};
+    const pending=assert.rejects(f.client.dispatchPap(f.sessionRef,operation,control),{code:'rate_limited'});
+    const held=await received;
+    const limit=()=>{held.writeHead(429,{'retry-after':'60'});held.end('{}');};
+    let recording!:()=>void,release!:()=>void;
+    const entered=new Promise<void>(resolve=>{recording=resolve;});
+    const paused=new Promise<void>(resolve=>{release=resolve;});
+    // Delay only the 429 writer's first key read, after actual response headers.
+    const slowKey=()=>{
+      f.options.secretStore.getEncryptionKey=async()=>{
+        f.options.secretStore.getEncryptionKey=secrets.getEncryptionKey;
+        recording();
+        await paused;
+        return secretKey;
+      };
+      limit();
+      return entered;
+    };
+    if (phase==='signing') await slowKey();
+    else {
+      // Hold the final asynchronous read after DNS, with the actual dispatch
+      // lock already taken. Leave all previous cooldown checks intact.
+      const store=other.store as unknown as {mergeAskCooldowns(...args:unknown[]):Promise<void>};
+      const merge=store.mergeAskCooldowns.bind(store);
+      store.mergeAskCooldowns=async(...args)=>{
+        if (lookups===2) {
+          store.mergeAskCooldowns=merge;
+          await slowKey();
+        }
+        return merge(...args);
+      };
+    }
+    const events:string[]=[];
+    const next={...operation,idempotencyKey:'75dd5d36-2cdd-4361-b613-a25fb566be01'};
+    try {
+      await assert.rejects(other.dispatchPap(f.sessionRef,next,{...control,observeBusiness:event=>events.push(event)}),{code:'rate_limited'});
+      assert.deepEqual(events,[]);
+      assert.equal(f.host.sessionCount,phase==='signing'?1:2);
+      assert.equal(lookups,phase==='signing'?1:2);
+      assert.equal(sends,1);
+      // A separate process must observe the fence before the writer resumes.
+      if(phase==='signing' && !shared) childCannotAsk(root,f.sessionRef,operation);
+    } finally { release(); await pending; }
+    assert.deepEqual(await readdir(join(root,'pap-ask-pending')),[]);
+  });
+}
+
+for (const shared of [true,false]) test(`Ask 429 blocks only catalog signatures on its own resource, shared=${shared}`,async t=>{
+  const {f,company,route,operation}=await askFixture(t,shared);
+  const catalog=company.routes.find(candidate=>candidate.operationId==='search_catalog')!;
+  assert.equal(route.resource===catalog.resource,shared);
+  const resource=resourceCooldownKey(company.companyId,route.resource);
+  let record!:(response:ReturnType<typeof jsonResponse>,at:number)=>Promise<void>;
+  await f.client.store.transaction((_state,_refresh,prepare)=>{record=prepare(resource);});
+  let release!:()=>void;
+  const paused=new Promise<void>(resolve=>{release=resolve;});
+  f.options.secretStore.getEncryptionKey=async()=>{
+    f.options.secretStore.getEncryptionKey=secrets.getEncryptionKey;
+    await paused;
+    return secretKey;
+  };
+  const pending=record(jsonResponse(operation.url,{},429,{'retry-after':'60'}),Date.now());
+  try {
+    const request=f.client.dispatchPap(f.sessionRef,{url:catalog.template,method:catalog.method,body:'{"query":"socks"}'});
+    if (shared) await assert.rejects(request,{code:'rate_limited'});
+    else assert.equal((await request).status,200);
+    assert.equal(f.host.sessionCount,shared?0:1);
+    assert.equal(f.transport.calls.filter(call=>call.url===catalog.template).length,shared?0:1);
+  } finally {release();await pending;}
+});
+
+test('Ask 429 survives a failed commit, rejects corrupt pending records and recovers in another process',async t=>{
+  const {f,company,route,operation}=await askFixture(t);
+  const resource=resourceCooldownKey(company.companyId,route.resource);
+  const root=f.client.store.root;
+  const now=Date.now();
+  let record!:(response:ReturnType<typeof jsonResponse>,at:number)=>Promise<void>;
+  await f.client.store.transaction((_state,_refresh,prepare)=>{record=prepare(resource);});
+  f.options.secretStore.getEncryptionKey=async()=>{throw Error('Fixture key provider unavailable');};
+  await assert.rejects(record(jsonResponse(operation.url,{},429,{'retry-after':'60'}),now),{code:'credential_unavailable'});
+  f.options.secretStore.getEncryptionKey=secrets.getEncryptionKey;
+  const directory=join(root,'pap-ask-pending');
+  const files=await readdir(directory);
+  assert.equal(files.length,1);
+  const path=join(directory,files[0]!);
+  const bytes=await readFile(path);
+  assert(!bytes.includes(Buffer.from(resource)) && !bytes.includes(Buffer.from(String(now+60000))));
+  await writeFile(path,bytes.subarray(0,20));
+  await assert.rejects(f.client.dispatchPap(f.sessionRef,operation),{code:'state_corrupt'});
+  assert.equal(f.host.sessionCount,0);
+  await writeFile(path,bytes);
+  await assert.rejects(f.client.dispatchPap(f.sessionRef,operation),{code:'rate_limited'});
+  assert.equal(f.host.sessionCount,0);
+  childCannotAsk(root,f.sessionRef,operation);
+  assert.deepEqual(await readdir(directory),[]);
+  assert.equal((await f.client.store.read()).cooldowns[resource]?.notBeforeMs,String(now+60000));
+  const clock=()=>now+61000;
+  const later=new PapClient({...f.options,clock,identityHost:new FixtureHost(binding,clock)},f.transport);
+  assert.equal((await later.dispatchPap(f.sessionRef,operation)).status,200);
+});
+
 test('Ask 429 survives a stale shopping commit and a new Node process without shortening older windows',async t=>{
   const {f,company,route,operation}=await askFixture(t);
   const resource=resourceCooldownKey(company.companyId,route.resource);
@@ -234,24 +371,17 @@ test('Ask 429 survives a stale shopping commit and a new Node process without sh
   const now=Date.now();
   const limited=(seconds:string)=>jsonResponse(operation.url,{},429,{'retry-after':seconds});
   const store=f.client.store;
-  await store.transaction(async state=>{
+  await store.transaction(async (state,_refresh,prepareAsk)=>{
     state.cooldowns[catalog]={notBeforeMs:String(now+120000),generation:7};
     await Promise.all([
-      store.recordAskCooldown(resource,limited('60'),now),
-      store.recordAskCooldown(resource,limited('5'),now+1000),
-      store.recordAskCooldown(catalog,limited('10'),now),
+      prepareAsk(resource)(limited('60'),now),
+      prepareAsk(resource)(limited('5'),now+1000),
+      prepareAsk(catalog)(limited('10'),now),
     ]);
     // Simulate a shopping request completing from a snapshot taken before the 429.
     assert.equal(state.cooldowns[resource],undefined);
   });
-  const child=execFileSync(process.execPath,['--import','tsx',fileURLToPath(new URL('./helpers/cooldown-child.ts',import.meta.url))],{
-    input:JSON.stringify({stateRoot:store.root,binding,master:secretKey.toString('base64url'),sessionRef:f.sessionRef,operation}),
-    encoding:'utf8',
-  });
-  const observed=JSON.parse(child);
-  assert.equal(observed.code,'rate_limited');
-  assert.equal(observed.signerCalls,0);
-  assert.equal(observed.networkCalls,0);
+  childCannotAsk(store.root,f.sessionRef,operation);
   const current=await store.read();
   assert.equal(current.cooldowns[resource]?.notBeforeMs,String(now+60000));
   assert.deepEqual(current.cooldowns[catalog],{notBeforeMs:String(now+120000),generation:7});
@@ -259,11 +389,13 @@ test('Ask 429 survives a stale shopping commit and a new Node process without sh
 
 test('Ask checks a concurrent 429 again after the last consent wait before sending',async t=>{
   const {f,company,route,operation,transport}=await askFixture(t);
+  const resource=resourceCooldownKey(company.companyId,route.resource);
+  let record!:(response:ReturnType<typeof jsonResponse>,at:number)=>Promise<void>;
+  await f.client.store.transaction((_state,_refresh,prepareAsk)=>{record=prepareAsk(resource);});
   await assert.rejects(f.client.dispatchPap(f.sessionRef,operation,{
     operationRef:operationRef(company,route),
     assertConsent:async()=>{
-      const resource=resourceCooldownKey(company.companyId,route.resource);
-      await f.client.store.recordAskCooldown(resource,jsonResponse(operation.url,{},429,{'retry-after':'60'}),Date.now());
+      await record(jsonResponse(operation.url,{},429,{'retry-after':'60'}),Date.now());
     },
   }),{code:'rate_limited'});
   assert(!transport.calls.some(call=>call.url===operation.url));

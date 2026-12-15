@@ -17,6 +17,10 @@ import { SafeHttpsTransport } from './network.js';
 import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, Operation, PapState, Session, Subject } from './types.js';
 import { httpsUrl, htu, id, isPapLoopbackRedirect, jwtParts, matchedRoute, matchesNegotiatedSession, parseJson, scopeFor, sha256 } from './util.js';
 
+// Common and Shopping can both inherit the origin resource when PRM is absent.
+function sharesAskResource(company: Company, resource: string) {
+  return company.routes.some(route => route.resource === resource && isUcpAsk(route));
+}
 function secureEqual(a: unknown, b: string): boolean {
   return typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
@@ -210,12 +214,13 @@ export class PapClient {
     if (remaining > BigInt(this.options.inlineCooldownWaitMs ?? 1500)) throw cooldownError(state, key, this.clock());
     return remaining;
   }
-  private async awaitCooldown(key: string, context: WaitContext): Promise<void> {
+  private async awaitCooldown(key: string, context: WaitContext, ask = false): Promise<void> {
     const controller = new AbortController(); const waiter = { controller, context }; this.cooldownWaiters.add(waiter);
     try {
       for (;;) {
         if (controller.signal.aborted) throw controller.signal.reason;
-        const state = await this.store.read(); this.assertWaitActive(state, context); const remaining = this.checkCooldown(state, key);
+        const state = ask ? await this.store.askSnapshot() : await this.store.read();
+        this.assertWaitActive(state, context); const remaining = this.checkCooldown(state, key);
         if (remaining === 0n) return;
         try { await delay(Math.min(Number(remaining), 50), undefined, { signal: controller.signal }); }
         catch { if (controller.signal.aborted) throw controller.signal.reason; throw new PapError('disconnected'); }
@@ -299,7 +304,7 @@ export class PapClient {
         && (reference === undefined || operationRef(initialCompany, route) === reference)); requirePap(initialRoute, 'unsafe_destination');
       const waitContext: WaitContext = { subjectRef: initialSubject.ref, sessionRef, accountSlot: initialSession.accountSlot, accountEpoch: initialSession.accountSlot ? initial.accountSlots[initialSession.accountSlot]?.epoch : undefined };
       if (waitContext.accountSlot) { requirePap(waitContext.accountEpoch !== undefined, 'reauthorization_required'); accountContext ??= { slot: waitContext.accountSlot, epoch: waitContext.accountEpoch }; }
-      await this.awaitCooldown(resourceCooldownKey(initialCompany.companyId, initialRoute.resource), waitContext);
+      await this.awaitCooldown(resourceCooldownKey(initialCompany.companyId, initialRoute.resource), waitContext, sharesAskResource(initialCompany, initialRoute.resource));
       await this.ensureCompanyFresh(initialSession.subjectRef);
       const state = await this.store.read(); const session = this.session(state, sessionRef); const subject = this.subject(state, session.subjectRef); const company = this.company(state, subject.companyRef);
       const bound = reference !== undefined && state.product?.operations[reference]?.sessionRef === sessionRef;
@@ -318,6 +323,7 @@ export class PapClient {
         requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
       }
       const publicAsk = isUcpAsk(route);
+      const askResource = sharesAskResource(company, route.resource);
       if (publicAsk) requirePap(!session.accountSlot && !frozen.scopes?.length, 'permission_denied');
       if (publicAsk || route.channel === 'ucp' && (route.operationId === 'get_store_context' || route.operationId === 'list_orders')) {
         const keys = [...new URL(url).searchParams.keys()];
@@ -360,8 +366,18 @@ export class PapClient {
       };
       const lease = await this.lease(subject, 'pap_session', route.resource, url);
       const delegation = await this.delegation(subject, lease, false, allowed);
-      await this.store.transaction(current => allowed(current));
-      const sessionJwt = await lease.signPapSessionRequest({ key: delegation.key, scope: scopeFor(subject), delegation: delegation.compact, clientId: subject.binding.clientId, sid: session.sid, sub: subject.userId, agentId: subject.agentId, httpMethod: method, httpUri: url, accessToken: grant?.accessToken });
+      const sign = () => lease.signPapSessionRequest({ key: delegation.key, scope: scopeFor(subject), delegation: delegation.compact, clientId: subject.binding.clientId, sid: session.sid, sub: subject.userId, agentId: subject.agentId, httpMethod: method, httpUri: url, accessToken: grant?.accessToken });
+      let signing: Promise<string> | undefined;
+      await this.store.transaction((current, refresh) => {
+        if (!askResource) return allowed(current);
+        return refresh(() => {
+          allowed(current);
+          signing = sign();
+          // Never hold either lock while waiting on the signer.
+          void signing.catch(() => {});
+        });
+      });
+      const sessionJwt = await (signing ?? sign());
       this.checkSessionJwt(sessionJwt, delegation, subject, session, method, url, grant?.accessToken);
       const sentHeaders: Record<string, string> = { ...headers, 'poppy-session': sessionJwt, 'poppy-version': session.protocolVersion };
       if (control.operationsApproval) sentHeaders[POPPY_APPROVAL] = approvalHeader(control.operationsApproval);
@@ -400,7 +416,7 @@ export class PapClient {
       try {
         // Same lock orders local disconnect/signout versus actual dispatch. No await between final CAS and HTTP start.
         let pending: Promise<HttpResponse> | undefined;
-        const immediate = await this.store.transaction(async (current, refreshCooldowns) => {
+        const immediate = await this.store.transaction(async (current, refreshCooldowns, prepareAsk) => {
           try { await lease.assertActive(); await dpopLease?.assertActive(); } catch { throw new PapError('permission_denied'); }
           await control.assertConsent?.();
           await refreshCooldowns();
@@ -427,11 +443,12 @@ export class PapClient {
             // Retain the cross-process fence through DNS and actual dispatch, not model inference.
             let started!: () => void;
             const barrier = new Promise<void>(resolve => { started = resolve; });
+            const record = prepareAsk(cooldownKey);
             pending = this.transport.requestAsk(url, request, started, dispatch).then(async answer => {
               // Register the deadline when HTTPS sees the headers, even if the
               // dispatch transaction has not finished saving its own state.
               try {
-                if (answer.status === 429) await this.store.recordAskCooldown(cooldownKey, answer, this.clock());
+                if (answer.status === 429) await record(answer, this.clock());
               } finally {
                 control.observeBusiness?.('response',answer.status);
               }
@@ -445,6 +462,13 @@ export class PapClient {
             response = orderPdf && method === 'GET' && isOrderPdfRoute(route)
               ? await this.transport.requestOrderPdf(url, request, dispatch)
               : await this.transport.request(url, request, dispatch);
+          } else if (askResource) {
+            let sent!: Promise<HttpResponse>;
+            await dispatch(() => {
+              sent = this.transport.request(url, request);
+              void sent.catch(() => {});
+            });
+            response = await sent;
           } else {
             attempted();
             response = await this.transport.request(url, request);
