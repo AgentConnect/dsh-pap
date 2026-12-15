@@ -14,7 +14,7 @@ import { DeviceCallbackHandoff } from './callback-handoff.js';
 import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, identityReferenceSchema, managementRequestSchema, operationRequestSchema, type PapHostConsumer, type PapManagementRequest, type ProductResult, type PapRequestTrace } from './product-api.js';
 import { assertApproval, matchesOperationSession, operationSession, operationRef, retiredAnonymousAsk, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
 import { httpsUrl, id, matchesNegotiatedSession, sha256 } from './util.js';
-import { isUcpRead } from './ucp.js';
+import { isUcpAsk, isUcpRead } from './ucp.js';
 import { strictJson } from './strict-json.js';
 import { CredentialHistory } from './credential-history.js';
 import { PapConsentPending, waitForConsent, type DomainOperationConsumer, type ConsentDecision } from './domain-consent.js';
@@ -661,6 +661,9 @@ export class PapService extends Service {
         const { route } = findOperation(state, operation.operationRef);
         if (!isUcpRead(route) && (!['GET','HEAD'].includes(route.method) || route.requiresConsent)) continue;
         const prior = state.product?.operations[operation.operationRef];
+        // A new session may bootstrap Ask, but only the owner can replace an
+        // existing Ask approval (including a disconnected or stale session).
+        if (prior && isUcpAsk(route)) continue;
         const priorSession = prior && state.sessions[prior.sessionRef];
         if (state.product?.disabled?.includes(operation.operationRef) ||
           prior && (prior.scopes.length || priorSession?.accountSlot || priorSession?.subjectRef !== storedSession.subjectRef)) continue;

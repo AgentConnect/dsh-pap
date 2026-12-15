@@ -587,6 +587,12 @@ for (const scenario of ['regular','anonymous','disconnected','new-anonymous'] as
     const hint = async () => value(await f.manager.operations()).find((op:any)=>op.operationRef===operationRef).reauthorization;
     if (mode==='regular') {
       assert.equal(status.staleVersion,true);
+      // Business rediscovery can open a compatible session, but cannot approve it.
+      value(await sdk.connect('shop.example'));
+      assert.equal((await read()).askBinding,undefined);
+      assert.equal((await read()).unavailableReason,'operation_reauthorization_required');
+      assert(!(await sdk.request({operationRef,idempotencyKey,body:{query:'Does it fit?'},expectedAskBinding:original.askBinding})).ok);
+      assert.equal(transport.calls.filter(call=>call.url===path).length,0);
       const next = value(await f.manager.manage({action:'session/reconnect',sessionRef:old.sessionRef}));
       assert.notEqual(next.sessionRef,old.sessionRef);
       assert.equal((await hint()).sessionRef,next.sessionRef);
@@ -642,6 +648,7 @@ test('regular Ask reconnect exposes explicit reauthorization without a version c
   assert.equal((await read()).enabled,false);
   assert.deepEqual((await owner()).reauthorization,{scopes:[]});
   const next=value(await f.manager.manage({action:'session/connect',companyRef:company.companyRef}));
+  value(await sdk.connect('shop.example'));
   const pending=await read();
   assert.equal(pending.askBinding,undefined);
   assert.equal(pending.unavailableReason,'operation_reauthorization_required');
