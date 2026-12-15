@@ -180,6 +180,7 @@ test('PAP connections asks the owner to reconnect and confirm the original check
   const controller=new PapSettingsController(()=>({pap:f.pap}));
   render(createElement(PapConnections,{controller})); await act(()=>controller.refresh());
   assert(screen.getByText('Demo · 协议版本已变更'));
+  assert(screen.getByText('连接或协议已变更，请重新允许该操作。'));
   assert(screen.getByText('请先重新连接该商家。'));
   assert.equal(screen.queryByRole('button',{name:'重新允许 POST /checkout-sessions'}),null);
   assert.deepEqual(f.calls,[]);
@@ -190,7 +191,7 @@ test('PAP connections asks the owner to reconnect and confirm the original check
   fireEvent.click(screen.getByRole('button',{name:'重新允许 POST /checkout-sessions'}));
   await waitFor(()=>assert.equal((screen.getByRole('button',{name:'刷新连接状态'}) as HTMLButtonElement).disabled,false));
   assert.deepEqual(f.calls[1],{action:'operation/enable',operationRef:'checkout',sessionRef:'session-account',scopes:['checkout:write']});
-  assert.equal(screen.queryByText('协议更新后需要重新允许该操作。'),null);
+  assert.equal(screen.queryByText('连接或协议已变更，请重新允许该操作。'),null);
   controller.dispose(); f.controller.dispose();
 });
 

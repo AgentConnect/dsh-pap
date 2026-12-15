@@ -29,7 +29,7 @@ export function operationSession(state: PapState, company: Company, approval?: P
 }
 
 function supportsAsk(session: Session, company: Company): boolean {
-  return !session.accountSlot && session.extensions?.ucp === '1' && matchesNegotiatedSession(session, company);
+  return session.connected && !session.accountSlot && session.extensions?.ucp === '1' && matchesNegotiatedSession(session, company);
 }
 
 export function matchesOperationSession(session: Session, company: Company, route: Route): boolean {
@@ -38,7 +38,7 @@ export function matchesOperationSession(session: Session, company: Company, rout
 
 function askBinding(state: PapState, company: Company, reference: string, approval?: ProductOperationApproval) {
   const session = operationSession(state, company, approval);
-  if (!session?.connected || !supportsAsk(session, company)) return;
+  if (!session || !supportsAsk(session, company)) return;
   return sha256Hex(JSON.stringify([reference, session.ref, session.generation]));
 }
 
@@ -58,13 +58,13 @@ export function publicOperations(state: PapState, enabledOnly = false, managemen
     const reference = operationRef(company, route); const approval = state.product?.operations[reference];
     const session = approval && state.sessions[approval.sessionRef];
     const retired = approval && retiredAnonymousAsk(state, company, route, approval);
-    const staleVersion = Boolean(retired || (session && !matchesOperationSession(session, company, route)));
-    if (enabledOnly && (!approval || staleVersion)) continue;
+    const needsReauthorization = Boolean(retired || (session && !matchesOperationSession(session, company, route)));
+    if (enabledOnly && (!approval || needsReauthorization)) continue;
     const subject = session && state.subjects[session.subjectRef];
     let reauthorization: { scopes: string[]; sessionRef?: string; anonymousSessionRef?: string } | undefined;
     if (management && retired && session) {
       reauthorization = { scopes: [], anonymousSessionRef: session.ref };
-    } else if (management && staleVersion && session && approval && subject?.companyRef === company.ref) {
+    } else if (management && needsReauthorization && session && approval && subject?.companyRef === company.ref) {
       if (subject.mode === 'anonymous') {
         if (session.connected) reauthorization = { scopes: [], anonymousSessionRef: session.ref };
       } else {
@@ -81,8 +81,8 @@ export function publicOperations(state: PapState, enabledOnly = false, managemen
       ...(route.operationId?{operationId:route.operationId}:{}),...(includeSchema?{bodySchema:route.bodySchema}:route.bodySchemaUnavailable||route.bodySchema!==undefined?{bodySchemaUnavailable:true}:{}),
       pathParameters: [...route.template.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)].map(x => x[1]),
       queryParameters: (route.parameters ?? []).filter(x => x.in === 'query').map(x => ({ name: x.name, required: x.required })),
-      enabled: Boolean(approval) && !staleVersion, account: Boolean(session?.accountSlot),
-      ...(staleVersion ? { unavailableReason: 'operation_reauthorization_required' } : {}),
+      enabled: Boolean(approval) && !needsReauthorization, account: Boolean(session?.accountSlot),
+      ...(needsReauthorization ? { unavailableReason: 'operation_reauthorization_required' } : {}),
       ...(reauthorization ? { reauthorization } : {}),
       requiresApproval: !isUcpRead(route) && (!['GET','HEAD'].includes(route.method) || Boolean(route.requiresConsent)),
       ...(isOperationsRoute(company, route) ? { approvalProtocol: 'pap-operations-v3' } : {}),
