@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { supportsFrontviaConfirmation } from './ucp.js';
+import { isUcpAsk, supportsFrontviaConfirmation } from './ucp.js';
 import { FRONTVIA_CONFIRMATION_HEADER, FRONTVIA_CONFIRMATION_VALUE } from './frontvia-checkout.js';
 import { asCooldownKey, assertCooldownElapsed, cooldownError, recordCooldown, remainingCooldownMs, resourceCooldownKey, responseHeader } from './cooldown.js';
 import { protocolFailure } from './auth-challenge.js';
@@ -11,11 +11,11 @@ import { PapError, requirePap, type PapAuthHint } from './errors.js';
 import type { PapHostOptions, PapSigningLease } from './host.js';
 import { PapStore } from './store.js';
 import { DelegationAttemptFailure, newDelegation, thumbprint, verifyCompact } from './delegation.js';
-import { findOperation, isOrderPdfRoute, operationRef } from './product-operations.js';
+import { findOperation, isOrderPdfRoute, matchesOperationSession, operationRef, retiredAnonymousAsk } from './product-operations.js';
 import { POPPY_APPROVAL, approvalHeader, isOperationsRoute, type OperationChallenge } from './operations-approval.js';
 import { SafeHttpsTransport } from './network.js';
-import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, Operation, PapState, Session, Subject } from './types.js';
-import { httpsUrl, htu, id, isPapLoopbackRedirect, jwtParts, matchedRoute, matchesNegotiatedSession, parseJson, scopeFor, sha256 } from './util.js';
+import type { AuthTransaction, Company, Delegation, Grant, HttpResponse, HttpTransport, KeyRef, KeyScope, Operation, PapState, Session, Subject } from './types.js';
+import { httpsUrl, htu, id, isPapLoopbackRedirect, jwtParts, matchedRoute, matchesNegotiatedSession, parseJson, scopeFor, sha256, waitForGuard } from './util.js';
 
 function secureEqual(a: unknown, b: string): boolean {
   return typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -29,7 +29,7 @@ export interface PapDispatchControl {
   operationRef?: string;
   orderPdf?: boolean;
   assertAllowed?: (state: PapState) => void;
-  /** Revalidate the consumed exact-operation permit immediately before physical dispatch. */
+  /** Repeatable check of the consumed permit. Never request or consume another approval here. */
   assertConsent?: () => Promise<void>;
   /** Constructed from a checked server challenge inside the Host approval path. */
   operationsApproval?: OperationChallenge;
@@ -67,7 +67,7 @@ export class PapClient {
     this.store = new PapStore(options.stateRoot, options.secretStore, sha256(JSON.stringify(options.binding)));
     this.discovery = new PapDiscovery(transport, this.clock, options.ucpPlatformProfileUrl);
   }
-  close(): void { this.closed = true; for (const waiter of this.cooldownWaiters) waiter.controller.abort(new PapError('disconnected')); for (const active of this.abortedSessions.values()) for (const controller of active) controller.abort(); this.options.identityHost.dispose?.(); }
+  close(): void { this.closed = true; for (const waiter of this.cooldownWaiters) waiter.controller.abort(new PapError('disconnected')); for (const active of this.abortedSessions.values()) for (const controller of active) controller.abort(new PapError('disconnected')); this.options.identityHost.dispose?.(); }
   async recover(): Promise<void> { await this.store.recover(); }
   async resolvePapCompany(domain: string): Promise<{ companyRef: string; companyId: string; name: string; authMode: Company['authMode']; scopes: string[]; ucpCapabilities?: string[]; ucpFulfillmentParents?: string[] }> {
     const company = await this.discoverCompany(domain);
@@ -128,7 +128,7 @@ export class PapClient {
       requirePap(previous, 'disconnected');
       const subject = this.subject(state, previous.subjectRef);
       const company = this.company(state, subject.companyRef);
-      requirePap(subject.mode === 'regular' && previous.protocolVersion !== company.protocolVersion, 'permission_denied');
+      requirePap(subject.mode === 'regular' && !matchesNegotiatedSession(previous, company), 'permission_denied');
       const existing = Object.values(state.sessions).find(session => session.connected && session.subjectRef === subject.ref &&
         session.accountSlot === previous.accountSlot && matchesNegotiatedSession(session, company));
       return { sessionRef: (existing ?? this.newSession(state, subject, previous.accountSlot)).ref };
@@ -143,12 +143,16 @@ export class PapClient {
       requirePap(product && approval && !product.disabled?.includes(reference), 'permission_denied');
       requirePap(approval.sessionRef === previousSessionRef, 'state_conflict');
       const previous = state.sessions[previousSessionRef];
-      requirePap(previous?.connected && !previous.accountSlot, 'disconnected');
-      const subject = this.subject(state, previous.subjectRef);
       const { company, route } = findOperation(state, reference);
-      requirePap(subject.mode === 'anonymous' && subject.companyRef === company.ref && !approval.scopes.length &&
-        previous.protocolVersion !== company.protocolVersion, 'permission_denied');
-      const replacement = this.newSession(state, this.newSubject(state, company, 'anonymous', Boolean(subject.agentId)));
+      let agent = true;
+      if (!retiredAnonymousAsk(state, company, route, approval)) {
+        requirePap(previous?.connected && !previous.accountSlot, 'disconnected');
+        const subject = this.subject(state, previous.subjectRef);
+        requirePap(subject.mode === 'anonymous' && subject.companyRef === company.ref && !approval.scopes.length &&
+          !matchesOperationSession(previous, company, route), 'permission_denied');
+        agent = Boolean(subject.agentId);
+      }
+      const replacement = this.newSession(state, this.newSubject(state, company, 'anonymous', agent));
       product.operations[reference] = { companyRef: company.ref, method: route.method, template: route.template,
         resource: route.resource, sessionRef: replacement.ref, scopes: [], generation: state.generation + 1 };
       return { operationRef: reference, enabled: true };
@@ -183,12 +187,15 @@ export class PapClient {
     this.discoveryFlights.set(company.ref, flight);
     try { await flight; } finally { if (this.discoveryFlights.get(company.ref) === flight) this.discoveryFlights.delete(company.ref); }
   }
-  private async lease(subject: Subject, purpose: 'pap_session' | 'pap_account', resource: string, destination?: string, requestedScopes: readonly string[] = []): Promise<PapSigningLease> {
+  private async lease(subject: Subject, purpose: 'pap_session' | 'pap_account', resource: string, destination?: string, requestedScopes: readonly string[] = [], signal?: AbortSignal): Promise<PapSigningLease> {
     requirePap(!this.closed, 'disconnected');
-    const state = await this.store.read(); const company = this.company(state, subject.companyRef);
+    const state = await this.store.read(signal); const company = this.company(state, subject.companyRef);
     requirePap(company.expiresAt > this.clock(), 'discovery_failed');
-    const lease = await this.options.identityHost.acquire(subject.binding, company, purpose, resource, destination, requestedScopes);
-    const identity = await lease.getOAuthClientIdentity(); requirePap(identity.clientId === subject.binding.clientId, 'permission_denied'); await lease.assertActive(); return lease;
+    const lease = await waitForGuard(signal, () => this.options.identityHost.acquire(subject.binding, company, purpose, resource, destination, requestedScopes));
+    const identity = await waitForGuard(signal, () => lease.getOAuthClientIdentity());
+    requirePap(identity.clientId === subject.binding.clientId, 'permission_denied');
+    await waitForGuard(signal, () => lease.assertActive());
+    return lease;
   }
   private assertWaitActive(state: PapState, context: WaitContext): void {
     requirePap(!this.closed, 'disconnected'); const subject = this.subject(state, context.subjectRef);
@@ -199,14 +206,21 @@ export class PapClient {
     if (context.transactionRef) { const transaction = state.transactions[context.transactionRef]; requirePap(transaction?.status === (context.pendingTransaction ? 'pending' : 'exchanging') && transaction.expiresAt > this.clock() && transaction.accountSlot === context.accountSlot && transaction.accountEpoch === context.accountEpoch, 'reauthorization_required'); }
     if (context.grantRef) { const grant = state.grants[context.grantRef]; requirePap(grant && grant.generation === context.grantGeneration && grant.status === (context.allowSignedOut ? 'revocation_pending' : 'refreshing'), 'state_conflict'); }
   }
-  private async awaitCooldown(key: string, context: WaitContext): Promise<void> {
+  // A pinned SDK request can reject a long wait before entering the main transaction.
+  // Short waits and every actual dispatch still pass through the normal admission path.
+  checkCooldown(state: PapState, key: string): bigint {
+    const remaining = remainingCooldownMs(state, key, this.clock());
+    if (remaining > BigInt(this.options.inlineCooldownWaitMs ?? 1500)) throw cooldownError(state, key, this.clock());
+    return remaining;
+  }
+  private async awaitCooldown(key: string, context: WaitContext, includePending = false): Promise<void> {
     const controller = new AbortController(); const waiter = { controller, context }; this.cooldownWaiters.add(waiter);
     try {
       for (;;) {
         if (controller.signal.aborted) throw controller.signal.reason;
-        const state = await this.store.read(); this.assertWaitActive(state, context); const remaining = remainingCooldownMs(state, key, this.clock());
+        const state = includePending ? await this.store.askSnapshot() : await this.store.read();
+        this.assertWaitActive(state, context); const remaining = this.checkCooldown(state, key);
         if (remaining === 0n) return;
-        if (remaining > BigInt(this.options.inlineCooldownWaitMs ?? 1500)) throw cooldownError(state, key, this.clock());
         try { await delay(Math.min(Number(remaining), 50), undefined, { signal: controller.signal }); }
         catch { if (controller.signal.aborted) throw controller.signal.reason; throw new PapError('disconnected'); }
       }
@@ -217,11 +231,11 @@ export class PapClient {
     const lease = await this.lease(subject, 'pap_session', subject.companyId);
     await this.delegation(subject, lease, true);
   }
-  private async delegation(subject: Subject, lease: PapSigningLease, force = false, assertAllowed?: (state: PapState) => void): Promise<Delegation> {
-    await this.cleanupRetirements(subject, lease);
+  private async delegation(subject: Subject, lease: PapSigningLease, force = false, assertAllowed?: (state: PapState) => void, signal?: AbortSignal): Promise<Delegation> {
+    await this.cleanupRetirements(subject, lease, signal);
     // Reserve before creating a key: failure/retirement must never roll back the create operation id.
     const reservation = await this.store.transaction(state => {
-      this.subject(state, subject.ref); assertAllowed?.(state);
+      signal?.throwIfAborted(); this.subject(state, subject.ref); assertAllowed?.(state);
       const existing = state.delegations[subject.ref];
       if (!force && existing && existing.expiresAt > this.clock() + 30000) return { existing };
       requirePap(!Object.values(state.retirements).some(x => x.subjectRef === subject.ref), 'delegation_blocked');
@@ -229,45 +243,47 @@ export class PapClient {
       const attempt = current?.status === 'reserved' ? current : { sequence: (current?.sequence ?? 0) + 1, status: 'reserved' as const };
       state.delegationAttempts[subject.ref] = attempt;
       return { attempt };
-    });
-    if (reservation.existing) { await this.cleanupRetirements(subject, lease); return reservation.existing; }
+    }, signal);
+    if (reservation.existing) { await this.cleanupRetirements(subject, lease, signal); return reservation.existing; }
     const attempt = reservation.attempt!;
     const result = await this.store.transaction(async state => {
-      this.subject(state, subject.ref); assertAllowed?.(state);
+      signal?.throwIfAborted(); this.subject(state, subject.ref); assertAllowed?.(state);
       const current = state.delegationAttempts[subject.ref];
       requirePap(current?.sequence === attempt.sequence, 'state_conflict');
       const existing = state.delegations[subject.ref];
       if (current.status === 'issued' && existing) return { delegation: existing };
       requirePap(current.status === 'reserved', 'delegation_blocked');
       try {
-        const next = await newDelegation(subject, lease, (existing?.generation ?? 0) + 1, this.clock(), `pap-delegation/${subject.ref}/attempt-${attempt.sequence}`);
+        const next = await newDelegation(subject, lease, (existing?.generation ?? 0) + 1, this.clock(), `pap-delegation/${subject.ref}/attempt-${attempt.sequence}`, signal);
         state.delegations[subject.ref] = next; current.status = 'issued';
         if (existing) state.retirements[existing.key.handle] = { subjectRef: subject.ref, key: existing.key };
         return { delegation: next };
       } catch (error) {
         if (error instanceof DelegationAttemptFailure) {
           current.status = 'failed';
-          if (!error.retired) state.retirements[error.key.handle] = { subjectRef: subject.ref, key: error.key };
+          state.retirements[error.key.handle] = { subjectRef: subject.ref, key: error.key };
         }
         // Before a handle was returned, creation may have succeeded: preserve its operation id for recovery.
+        // Commit the reservation or pending retirement even on interruption.
+        // A cancelled renewal must never fall back to the old delegation.
+        if (signal?.aborted) return { errorCode: (signal.reason as PapError).code };
         if (!force && existing && existing.expiresAt > this.clock()) {
-          try { await lease.assertActive(); return { delegation: existing }; }
+          try { await waitForGuard(signal, () => lease.assertActive()); return { delegation: existing }; }
           catch (authorizationError) { return { errorCode: authorizationError instanceof PapError ? authorizationError.code : 'permission_denied' as const }; }
         }
         return { errorCode: error instanceof PapError || error instanceof DelegationAttemptFailure ? error.code : 'delegation_blocked' as const };
       }
-    });
+    }, signal);
+    await this.cleanupRetirements(subject, lease, signal);
     if (result.errorCode) throw new PapError(result.errorCode);
-    await this.cleanupRetirements(subject, lease);
     return result.delegation!;
   }
-  private async cleanupRetirements(subject: Subject, lease: PapSigningLease): Promise<void> {
-    const pending = Object.values((await this.store.read()).retirements).filter(x => x.subjectRef === subject.ref);
+  private async cleanupRetirements(subject: Subject, lease: PapSigningLease, signal?: AbortSignal): Promise<void> {
+    const pending = Object.values((await this.store.read(signal)).retirements).filter(x => x.subjectRef === subject.ref);
     for (const item of pending) {
       try {
-        await lease.retireTemporaryKey(item.key, scopeFor(subject));
-        await this.store.transaction(state => { delete state.retirements[item.key.handle]; });
-      } catch { /* Keep the durable retry reference; an old Delegation is never selected again. */ }
+        await this.store.retire(item, () => lease.retireTemporaryKey(item.key, scopeFor(subject)), signal);
+      } catch { signal?.throwIfAborted(); /* Keep the durable retirement until recovery. */ }
     }
   }
   async dispatchPap(sessionRef: string, operation: Operation, control: PapDispatchControl = {}): Promise<HttpResponse> {
@@ -289,7 +305,8 @@ export class PapClient {
         && (reference === undefined || operationRef(initialCompany, route) === reference)); requirePap(initialRoute, 'unsafe_destination');
       const waitContext: WaitContext = { subjectRef: initialSubject.ref, sessionRef, accountSlot: initialSession.accountSlot, accountEpoch: initialSession.accountSlot ? initial.accountSlots[initialSession.accountSlot]?.epoch : undefined };
       if (waitContext.accountSlot) { requirePap(waitContext.accountEpoch !== undefined, 'reauthorization_required'); accountContext ??= { slot: waitContext.accountSlot, epoch: waitContext.accountEpoch }; }
-      await this.awaitCooldown(resourceCooldownKey(initialCompany.companyId, initialRoute.resource), waitContext);
+      // A pending Ask 429 still applies to this resource after discovery drops Common.
+      await this.awaitCooldown(resourceCooldownKey(initialCompany.companyId, initialRoute.resource), waitContext, true);
       await this.ensureCompanyFresh(initialSession.subjectRef);
       const state = await this.store.read(); const session = this.session(state, sessionRef); const subject = this.subject(state, session.subjectRef); const company = this.company(state, subject.companyRef);
       const bound = reference !== undefined && state.product?.operations[reference]?.sessionRef === sessionRef;
@@ -307,7 +324,9 @@ export class PapClient {
           control.assertConsent && control.singleOperation, 'permission_denied');
         requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
       }
-      if (route.channel === 'ucp' && (route.operationId === 'get_store_context' || route.operationId === 'list_orders')) {
+      const publicAsk = isUcpAsk(route);
+      if (publicAsk) requirePap(!session.accountSlot && !frozen.scopes?.length, 'permission_denied');
+      if (publicAsk || route.channel === 'ucp' && (route.operationId === 'get_store_context' || route.operationId === 'list_orders')) {
         const keys = [...new URL(url).searchParams.keys()];
         requirePap(keys.length <= (route.parameters?.length ?? 0) &&
           new Set(keys).size === keys.length && keys.every(key => route.parameters?.some(parameter => parameter.name === key)),
@@ -337,69 +356,183 @@ export class PapClient {
         }
       } else requirePap((frozen.scopes?.length ?? 0) === 0, 'reauthorization_required');
       const cooldownKey = resourceCooldownKey(company.companyId, route.resource);
-      const allowed = (current: PapState) => { requirePap(!control.signal?.aborted, 'disconnected'); control.assertAllowed?.(current); this.assertWaitActive(current, waitContext); assertCooldownElapsed(current, cooldownKey, this.clock()); };
-      const lease = await this.lease(subject, 'pap_session', route.resource, url);
-      const delegation = await this.delegation(subject, lease, false, allowed);
-      await this.store.transaction(current => allowed(current));
-      const sessionJwt = await lease.signPapSessionRequest({ key: delegation.key, scope: scopeFor(subject), delegation: delegation.compact, clientId: subject.binding.clientId, sid: session.sid, sub: subject.userId, agentId: subject.agentId, httpMethod: method, httpUri: url, accessToken: grant?.accessToken });
-      this.checkSessionJwt(sessionJwt, delegation, subject, session, method, url, grant?.accessToken);
-      const sentHeaders: Record<string, string> = { ...headers, 'poppy-session': sessionJwt, 'poppy-version': session.protocolVersion };
-      if (control.operationsApproval) sentHeaders[POPPY_APPROVAL] = approvalHeader(control.operationsApproval);
-      const extensions = Object.entries(session.extensions ?? {}).sort(([a],[b]) => a.localeCompare(b));
-      if (extensions.length) sentHeaders['poppy-extensions'] = extensions.map(([name,version]) => `${JSON.stringify(name)};v=${JSON.stringify(version)}`).join(', ');
-      if (route.channel === 'ucp') {
-        sentHeaders['ucp-agent'] = `profile=${JSON.stringify(company.ucp!.platformProfileUrl)}`;
-        sentHeaders['request-id'] = randomUUID();
-        if (!['GET','HEAD'].includes(method) && !route.operationId?.match(/^(search_catalog|lookup_catalog|get_product)$/)) requirePap(typeof frozen.idempotencyKey === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(frozen.idempotencyKey), 'permission_denied');
-      }
-      let dpopLease: PapSigningLease | undefined;
-      if (grant) {
-        if (route.channel === 'ucp') requirePap(grant.tokenType === 'Bearer', 'unsupported_profile');
-        sentHeaders.authorization = `${grant.tokenType} ${grant.accessToken}`;
-        if (grant.tokenType === 'DPoP') {
-          requirePap(grant.dpopKey, 'credential_unavailable');
-          dpopLease = await this.lease(subject, 'pap_account', grant.resource, url, grant.scope);
-          try {
-            const nonce = await this.store.transaction(current => { allowed(current); return current.nonces[`resource:${new URL(url).origin}`]; });
-            sentHeaders.dpop = await dpopLease!.signDpopProof({ key: grant.dpopKey!, scope: scopeFor(subject, grant.accountSlot), httpMethod: method, httpUri: url, accessToken: grant.accessToken, nonce });
-          } catch (error) {
-            if (error instanceof PapError && error.code === 'credential_unavailable') await this.store.transaction(current => { const item = current.grants[grant.ref]; if (item?.generation === grant.generation) { item.status = 'reauthorization_required'; item.generation++; } });
-            throw error;
-          }
-          await dpopLease.assertActive();
-        }
-      }
-      await lease.assertActive();
+      const assertActive = (current: PapState) => {
+        requirePap(!control.signal?.aborted, 'disconnected');
+        control.assertAllowed?.(current);
+        this.assertWaitActive(current, waitContext);
+      };
+      const allowed = (current: PapState) => {
+        assertActive(current);
+        assertCooldownElapsed(current, cooldownKey, this.clock());
+      };
       const controller = new AbortController();
-      const cancel = () => controller.abort();
+      const cancel = () => controller.abort(new PapError('disconnected'));
       control.signal?.addEventListener('abort', cancel, { once: true });
-      if (control.signal?.aborted) controller.abort();
+      if (control.signal?.aborted) cancel();
       const active = this.abortedSessions.get(sessionRef) ?? new Set(); active.add(controller); this.abortedSessions.set(sessionRef, active);
+      // Bound the Host preflight even before the transport owns an HTTPS slot.
+      const timeout = this.transport instanceof SafeHttpsTransport
+        ? setTimeout(() => controller.abort(new PapError('request_not_sent')), this.transport.timeoutMs) : undefined;
+      const wait = <T>(guard: () => Promise<T>) => waitForGuard(controller.signal, guard);
       let response: HttpResponse;
       let businessAttempted = false;
       try {
-        // Same lock orders local disconnect/signout versus actual dispatch. No await between final CAS and HTTP start.
-        response = await this.store.transaction(async current => {
-          try { await lease.assertActive(); await dpopLease?.assertActive(); } catch { throw new PapError('permission_denied'); }
-          await control.assertConsent?.();
+        const lease = await this.lease(subject, 'pap_session', route.resource, url, [], controller.signal);
+        const delegation = await this.delegation(subject, lease, false, allowed, controller.signal);
+        let dpopLease: PapSigningLease | undefined;
+        // Both a signature and an HTTPS handoff must recheck admission after
+        // waiting on Host custody, including on every lock retry.
+        const authorize = async (signal = controller.signal) => {
+          const consent = control.assertConsent;
+          if (consent) await waitForGuard(signal, consent);
+          await waitForGuard(signal, async () => {
+            try { await Promise.all([lease.assertActive(), dpopLease?.assertActive()]); }
+            catch { throw new PapError('permission_denied'); }
+          });
+          if (consent) await waitForGuard(signal, consent);
+        };
+        const assertResource = (current: PapState) => {
+          controller.signal.throwIfAborted();
+          allowed(current);
           if (control.operationsApproval) requirePap(control.operationsApproval.expiresAt > this.clock(), 'identity_authorization_expired');
-          allowed(current); requirePap(!controller.signal.aborted, 'disconnected');
           const currentSession = this.session(current, sessionRef);
-          requirePap(this.company(current, subject.companyRef).generation === company.generation && currentSession.generation === session.generation && current.delegations[subject.ref]?.generation === delegation.generation, 'state_conflict');
-          if (grant) { this.assertAccountEpoch(current, subject, grant.accountSlot, grant.accountEpoch); requirePap(current.grants[grant.ref]?.generation === grant.generation && current.grants[grant.ref]?.status === 'active', 'state_conflict'); }
-          control.captureSecrets?.([sessionJwt, sentHeaders.dpop, sentHeaders.authorization, grant?.accessToken, grant?.refreshToken, subject.userId, subject.agentId, session.sid].filter((value): value is string => Boolean(value)), grant ? { accessToken: grant.accessToken, refreshToken: grant.refreshToken, accessExpiresInMs: grant.expiresAt === undefined ? undefined : Math.max(0, grant.expiresAt - this.clock()) } : undefined);
-          control.observeBusiness?.('attempted');
-          businessAttempted = true;
+          requirePap(this.company(current, subject.companyRef).generation === company.generation &&
+            currentSession.generation === session.generation &&
+            current.delegations[subject.ref]?.generation === delegation.generation, 'state_conflict');
+          if (grant) {
+            this.assertAccountEpoch(current, subject, grant.accountSlot, grant.accountEpoch);
+            const live = current.grants[grant.ref];
+            requirePap(live?.generation === grant.generation && live.status === 'active', 'state_conflict');
+          }
+        };
+        const signForResource = async (signer: PapSigningLease, key: KeyRef, scope: KeyScope,
+                                       sign: (current: PapState) => Promise<string>) => {
+          // A different route can share a resource but need a fresh Host key reference.
+          // Restoration must finish before the last cooldown and permission checks.
+          if (signer.prepareResourceKey) await wait(() => signer.prepareResourceKey!(scope, key));
+          let signing!: Promise<string>;
+          await this.store.resourceTransaction(controller.signal, admit => admit(current => {
+            assertResource(current);
+            signing = sign(current);
+            // Never hold either lock while waiting on the signer.
+            void signing.catch(() => {});
+          }, authorize));
+          return wait(() => signing);
+        };
+        const sessionScope = scopeFor(subject);
+        const sessionJwt = await signForResource(lease, delegation.key, sessionScope,
+          () => lease.signPapSessionRequest({ key: delegation.key, scope: sessionScope, delegation: delegation.compact, clientId: subject.binding.clientId, sid: session.sid, sub: subject.userId, agentId: subject.agentId, httpMethod: method, httpUri: url, accessToken: grant?.accessToken }));
+        this.checkSessionJwt(sessionJwt, delegation, subject, session, method, url, grant?.accessToken);
+        const sentHeaders: Record<string, string> = { ...headers, 'poppy-session': sessionJwt, 'poppy-version': session.protocolVersion };
+        if (control.operationsApproval) sentHeaders[POPPY_APPROVAL] = approvalHeader(control.operationsApproval);
+        const extensions = Object.entries(session.extensions ?? {}).sort(([a],[b]) => a.localeCompare(b));
+        if (extensions.length) sentHeaders['poppy-extensions'] = extensions.map(([name,version]) => `${JSON.stringify(name)};v=${JSON.stringify(version)}`).join(', ');
+        if (route.channel === 'ucp') {
+          sentHeaders['ucp-agent'] = `profile=${JSON.stringify(company.ucp!.platformProfileUrl)}`;
+          sentHeaders['request-id'] = randomUUID();
+          if (!['GET','HEAD'].includes(method) && !route.operationId?.match(/^(search_catalog|lookup_catalog|get_product)$/)) requirePap(typeof frozen.idempotencyKey === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(frozen.idempotencyKey), 'permission_denied');
+        }
+        if (grant) {
+          if (route.channel === 'ucp') requirePap(grant.tokenType === 'Bearer', 'unsupported_profile');
+          sentHeaders.authorization = `${grant.tokenType} ${grant.accessToken}`;
+          if (grant.tokenType === 'DPoP') {
+            requirePap(grant.dpopKey, 'credential_unavailable');
+            dpopLease = await this.lease(subject, 'pap_account', grant.resource, url, grant.scope, controller.signal);
+            try {
+              const accountScope = scopeFor(subject, grant.accountSlot);
+              sentHeaders.dpop = await signForResource(dpopLease, grant.dpopKey, accountScope, current => dpopLease!.signDpopProof({
+                key: grant.dpopKey!, scope: accountScope, httpMethod: method, httpUri: url,
+                accessToken: grant.accessToken, nonce: current.nonces[`resource:${new URL(url).origin}`],
+              }));
+            } catch (error) {
+              if (error instanceof PapError && error.code === 'credential_unavailable') await this.store.transaction(current => { const item = current.grants[grant.ref]; if (item?.generation === grant.generation) { item.status = 'reauthorization_required'; item.generation++; } });
+              throw error;
+            }
+          }
+        }
+        let pending: Promise<HttpResponse> | undefined;
+        // This unlocked preflight can only reject. Revalidate the full local
+        // binding under the main lock after DNS and the last Host checks.
+        if (this.transport instanceof SafeHttpsTransport) {
+          await authorize();
+          assertResource(await wait(() => this.store.askSnapshot()));
+        }
+        const immediate = await this.store.resourceTransaction(controller.signal, async (admit, prepareAsk) => {
+          let dispatched!: PapState;
+          clearTimeout(timeout); // HTTPS now owns the deadline, including the final Host checks.
+          const dispatch = (start: () => void, signal?: AbortSignal) => admit(current => {
+            assertResource(current);
+            control.captureSecrets?.([sessionJwt, sentHeaders.dpop, sentHeaders.authorization, grant?.accessToken, grant?.refreshToken, subject.userId, subject.agentId, session.sid].filter((value): value is string => Boolean(value)), grant ? { accessToken: grant.accessToken, refreshToken: grant.refreshToken, accessExpiresInMs: grant.expiresAt === undefined ? undefined : Math.max(0, grant.expiresAt - this.clock()) } : undefined);
+            dispatched = current;
+            control.observeBusiness?.('attempted');
+            businessAttempted = true;
+            start();
+          }, authorize, signal);
           const request = { method, headers: sentHeaders, body: frozen.body, signal: controller.signal };
-          const response = orderPdf && method === 'GET' && isOrderPdfRoute(route) && this.transport instanceof SafeHttpsTransport
-            ? await this.transport.requestOrderPdf(url, request)
-            : await this.transport.request(url, request);
+          if (publicAsk && this.transport instanceof SafeHttpsTransport) {
+            // Release the main lock once HTTPS starts, before model inference.
+            let started!: () => void;
+            const barrier = new Promise<void>(resolve => { started = resolve; });
+            const record = prepareAsk(cooldownKey);
+            pending = this.transport.requestAsk(url, request, started, dispatch).then(async answer => {
+              // Register the deadline when HTTPS sees the headers, even if the
+              // dispatch transaction has not finished saving its own state.
+              try {
+                if (answer.status === 429) await record(answer, this.clock());
+              } finally {
+                control.observeBusiness?.('response',answer.status);
+              }
+              return answer;
+            });
+            await Promise.race([barrier, pending]);
+            return;
+          }
+          let response: HttpResponse;
+          if (this.transport instanceof SafeHttpsTransport) {
+            response = orderPdf && method === 'GET' && isOrderPdfRoute(route)
+              ? await this.transport.requestOrderPdf(url, request, dispatch)
+              : await this.transport.request(url, request, dispatch);
+          } else {
+            let sent!: Promise<HttpResponse>;
+            await dispatch(() => {
+              sent = this.transport.request(url, request);
+              void sent.catch(() => {});
+            });
+            response = await sent;
+          }
           control.observeBusiness?.('response',response.status);
-          if (response.status === 429) recordCooldown(current, cooldownKey, response, this.clock());
+          if (response.status === 429) recordCooldown(dispatched, cooldownKey, response, this.clock());
           return response;
         });
+        if (pending) {
+          const answer = await pending;
+          await lease.assertActive();
+          const validateDelivery = (current: PapState) => {
+            // A parallel 429 gates new dispatches, not a response already in flight.
+            assertActive(current);
+            requirePap(!controller.signal.aborted, 'disconnected');
+            const live = this.session(current, sessionRef);
+            // Rediscovery advances generation even when the signed destination and metadata are identical.
+            const latest = this.company(current, subject.companyRef);
+            requirePap(live.generation === session.generation && live.sid === session.sid &&
+              live.subjectRef === subject.ref && !live.accountSlot &&
+              latest.metadataDigest === company.metadataDigest && latest.protocolVersion === company.protocolVersion &&
+              latest.routes.some(candidate => isUcpAsk(candidate) && operationRef(latest, candidate) === operationRef(company, route)) &&
+              current.delegations[subject.ref]?.generation === delegation.generation, 'state_conflict');
+            return answer;
+          };
+          if (answer.status === 429) {
+            const current = await this.store.askSnapshot();
+            validateDelivery(current);
+            throw cooldownError(current, cooldownKey, this.clock());
+          }
+          response = await this.store.transaction(validateDelivery);
+        } else {
+          requirePap(immediate, 'request_uncertain');
+          response = immediate;
+        }
       } catch (error) { if (error instanceof PapError || !businessAttempted) throw error; throw new PapError('request_uncertain'); }
-      finally { control.signal?.removeEventListener('abort', cancel); active.delete(controller); if (active.size === 0) this.abortedSessions.delete(sessionRef); }
+      finally { clearTimeout(timeout); control.signal?.removeEventListener('abort', cancel); active.delete(controller); if (active.size === 0) this.abortedSessions.delete(sessionRef); }
       if (response.status >= 300 && response.status < 400) throw new PapError('redirect_blocked');
       if (response.status === 429) { const limited = await this.store.read(); throw cooldownError(limited, cooldownKey, this.clock()); }
       const failure = protocolFailure(response, company, route.resource, grant?.tokenType, route.channel); const error = failure.code;
@@ -696,7 +829,7 @@ export class PapClient {
   }
   async disconnectPap(sessionRef: string): Promise<void> {
     for (const waiter of this.cooldownWaiters) if (waiter.context.sessionRef === sessionRef) waiter.controller.abort(new PapError('disconnected'));
-    for (const controller of this.abortedSessions.get(sessionRef) ?? []) controller.abort();
+    for (const controller of this.abortedSessions.get(sessionRef) ?? []) controller.abort(new PapError('disconnected'));
     const ended = await this.store.transaction(state => { const session = state.sessions[sessionRef]; requirePap(session, 'disconnected'); const subject = this.subject(state, session.subjectRef); session.connected = false; session.generation++; return { subject, delegation: state.delegations[subject.ref] }; });
     if (ended.subject.mode === 'anonymous') {
       try { if (ended.delegation) { const lease = await this.lease(ended.subject, 'pap_session', ended.subject.companyId); await lease.retireTemporaryKey(ended.delegation.key, scopeFor(ended.subject)); } }

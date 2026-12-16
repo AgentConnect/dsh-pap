@@ -235,7 +235,13 @@ npm run test:native-account-component -- /absolute/C/test/helpers/native-protoco
 
 资源冷却按当前本地身份/owner Store 内的 Company+resource 隔离，OAuth endpoint 冷却按 Company+精确 AS issuer 隔离，二者即使同 origin 也不共用窗口。Retry-After 支持 delta-seconds 和 HTTP-date；绝对截止时间以精确整数字符串保存在加密状态中，不截短到 300 秒。缺失/非法值使用本地一秒 fence，不伪造远端 TTL。较短窗口可等待，较长窗口返回 `PapError.retryAfterSeconds` 并保持 fence；超大整数用十进制字符串返回。Host engine 的 `inlineCooldownWaitMs` 为 0–5000ms，默认1500ms，只约束本次愿意等待多久，不缩短服务器窗口。
 
-close、断开和账户退出可取消等待；这些动作不清除共享 fence。等待后重新检查当前 scope、账户 epoch、连接、generation 和 C lease。实际发送的持锁 callback 在等待 Store 锁/secret resolver 后再次检查真实 C Session/DPoP lease，随后同步完成本地 CAS 并启动 HTTP，不能使用撤销后的旧签名发出请求。
+close、断开和账户退出可取消等待；这些动作不清除共享 fence。等待后重新检查当前 scope、账户 epoch、连接、generation 和 C lease。协议适配器先恢复 Host 密钥引用，再检查是否允许发起 Session 或 DPoP 签名。每次签名和派发资源请求前，PAP 都会在验证签名租约前后分别复核主机策略和单次许可。内置 HTTPS 传输在域名解析后重复检查。若状态锁或冷却锁被占用，PAP 会释放已取得的锁，等待后重新核验授权。取得两把锁后，同步检查最新状态、已提交和待提交的 429 记录及取消信号，然后启动 HTTP。Host 各项检查独立且异步，某项权限最后一次检查结束后发生的撤销，无法保证阻止本次发送。
+
+内置 HTTPS 客户端分别为签名前的宿主授权检查、从域名解析到收到 HTTP 响应的传输过程计时，每段默认 10 秒。在等待宿主检查或重试获取锁时，超时或取消会释放已占用的 HTTPS 并发名额。迟到的校验结果不能再触发请求。发送前中止的业务请求标记为 `not_sent`。已经发送但未收到响应就超时或取消的请求标记为 `unknown`。
+
+取消委托申请时，PAP 先保存恢复状态再释放状态锁。若宿主尚未返回密钥句柄，重试时沿用原来的创建操作 ID。若已收到句柄但未完成委托签发，PAP 会先记录待回收的密钥，下一次创建密钥前必须完成回收。宿主已开始的操作可能在本地继续执行，迟到的结果不能触发业务请求。
+
+委托签发失败或轮换时，PAP 先持久保存待退役记录，再请求宿主退役密钥。宿主确认成功后，即使原调用已取消，PAP 也会在状态锁外写入私有空回执 `pap-retired-*`。文件名用 HMAC 绑定身份命名空间、主体、句柄、代次、用途和密钥指纹。下一次状态事务核验回执，在加密状态提交后才清理回执。恢复时也会清理过期回执。密钥不可用或宿主响应丢失都不能证明退役成功。若宿主已完成退役但成功结果未能持久保存，系统会继续阻止新建密钥，直到能够确认退役。
 
 401/403 优先解析标准 Bearer/DPoP WWW-Authenticate，支持多 challenge、quoted comma/escape，重复或歧义参数拒绝。`PapError.authHint` 只可能包含固定 scheme、当前 Company 已广告的合法 scope 和当前 resource 的精确标准 PRM URL；realm、error_description、任意 URL/query 或远端秘密不会进入提示/日志。提示不触发 metadata fetch、resource 切换、Token 请求或扩权。非标准 Session/旧登录错误不能通过 OAuth challenge 触发新 sid 或副作用重放。
 
@@ -316,3 +322,11 @@ Host 可以在 PAP 插件配置中显式设置 `businessConsumers: ['dsh-frontvi
 ### 域名模式重启后的业务状态恢复
 
 经 Host 显式授权的业务消费者读取状态时，与管理页面一样恢复当前默认公共身份的本地 PAP 状态。恢复只读本地持久化数据，不发现或重新连接 Company，不复活用户已断开的 Session；并发状态读取与域名连接串行化，身份变化和撤销仍阻止旧引用访问。
+
+### 本地联调 UCP Ask
+
+商家和客户端均声明 Common REST 与 Ask 能力后，插件可使用公开只读操作 `ask_business`。客户端对协商得到的地址签名，并保留原幂等键。内置 HTTPS 传输在发出请求后释放本地存储锁，收到商家回复后重新检查会话、委托、租约和企业版本。无法报告派发时点的自定义传输仍沿用原有串行逻辑。联调需要配套的 Customer 工作树和支持 Ask 的测试平台 Profile。
+
+已授权的业务插件通过 `operations()` 读取 `ask_business` 当前会话的 `askBinding`。首次请求和重试都要把这个值作为顶层 `expectedAskBinding` 传给 `request()`。PAP 在本地校验，不将该字段发给商家。若实际会话或其代次已变更，请让用户重新提问，勿用新绑定重发原请求。
+
+业务插件验店时，还可以从 `status()` 读取目标企业的 `discoveryGeneration`，连同会话绑定一起将该值作为顶层 `expectedAskDiscoveryGeneration` 传入。PAP 在申请授权前和派发前进行本地校验。若发现版本变化，请重新验店。重新发现时即使 Ask 暂时不可用，同一企业、同一资源的其他请求也须遵守已收到的 Ask 限流。

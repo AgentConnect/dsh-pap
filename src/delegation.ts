@@ -2,7 +2,7 @@ import { createPublicKey, verify } from 'node:crypto';
 import type { PapSigningLease } from './host.js';
 import type { Delegation, KeyRef, PublicJwk, Subject } from './types.js';
 import { PapError, requirePap } from './errors.js';
-import { jwtParts, scopeFor, sha256 } from './util.js';
+import { jwtParts, scopeFor, sha256, waitForGuard } from './util.js';
 export function thumbprint(jwk: PublicJwk): string { return sha256(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y })); }
 export function verifyCompact(jwt: string, jwk: PublicJwk): boolean {
   try {
@@ -23,21 +23,22 @@ export function checkDelegation(jwt: string, key: KeyRef, clientId: string, iden
   return exp * 1000;
 }
 export class DelegationAttemptFailure extends Error {
-  constructor(readonly code: import('./errors.js').PapErrorCode, readonly key: KeyRef, readonly retired: boolean) { super('Delegation attempt failed'); }
+  constructor(readonly code: import('./errors.js').PapErrorCode, readonly key: KeyRef) { super('Delegation attempt failed'); }
 }
-export async function newDelegation(subject: Subject, lease: PapSigningLease, generation: number, now: number, operationId: string): Promise<Delegation> {
+export async function newDelegation(subject: Subject, lease: PapSigningLease, generation: number, now: number, operationId: string, signal?: AbortSignal): Promise<Delegation> {
   const scope = scopeFor(subject);
-  const identity = await lease.getOAuthClientIdentity();
+  const identity = await waitForGuard(signal, () => lease.getOAuthClientIdentity());
   requirePap(identity.clientId === subject.binding.clientId, 'permission_denied');
-  const key = await lease.createDelegatedKey(scope, operationId);
+  // Until the Host returns a handle, a retry must use the same reserved operation.
+  const key = await waitForGuard(signal, () => lease.createDelegatedKey(scope, operationId));
   try {
     requirePap(key.purpose === 'pap_session', 'delegation_blocked');
-    const compact = await lease.issuePapDelegation(key, scope, 3600);
+    const compact = await waitForGuard(signal, () => lease.issuePapDelegation(key, scope, 3600));
     const expiresAt = checkDelegation(compact, key, subject.binding.clientId, identity, now);
-    await lease.assertActive();
+    await waitForGuard(signal, () => lease.assertActive());
     return { subjectRef: subject.ref, key, compact, expiresAt, generation };
   } catch (error) {
-    let retired = false; try { await lease.retireTemporaryKey(key, scope); retired = true; } catch {}
-    throw new DelegationAttemptFailure(error instanceof PapError ? error.code : 'delegation_blocked', key, retired);
+    // Commit the failed handle before retiring it, just as for a replaced delegation.
+    throw new DelegationAttemptFailure(error instanceof PapError ? error.code : 'delegation_blocked', key);
   }
 }

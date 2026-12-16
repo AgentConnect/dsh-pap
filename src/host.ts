@@ -8,6 +8,8 @@ export interface PapSigningLease {
   getOAuthClientIdentity(): Promise<{ clientId: string; alg: string; kid: string; publicJwk?: PublicJwk; redirectUris?: string[] }>;
   createDelegatedKey(scope: KeyScope, operationId: string): Promise<KeyRef>;
   issuePapDelegation(key: KeyRef, scope: KeyScope, ttlSeconds: number): Promise<string>;
+  /** Resolve a persisted key before resource admission. The next proof can then start synchronously. */
+  prepareResourceKey?(scope: KeyScope, key: KeyRef): Promise<void>;
   signPapSessionRequest(input: { key: KeyRef; scope: KeyScope; delegation: string; clientId: string; sid: string; sub: string; agentId?: string; httpMethod: string; httpUri: string; accessToken?: string }): Promise<string>;
   createDpopKey(scope: KeyScope, operationId: string): Promise<KeyRef>;
   signDpopProof(input: { key: KeyRef; scope: KeyScope; httpMethod: string; httpUri: string; accessToken?: string; nonce?: string }): Promise<string>;

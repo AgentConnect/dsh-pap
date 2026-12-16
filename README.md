@@ -253,3 +253,21 @@ resource access token is cached, so refresh tokens are never copied into
 independently rotating resource records. The optional Identity evidence field
 `pushedAuthorizationRequestEndpoint` requires the matching candidate Identity
 plugin for explicit PAR method restrictions. Existing ES256 signing remains valid.
+
+### Local UCP Ask integration
+
+When both profiles advertise Common REST and the Ask capability, the plugin can use the public read operation `ask_business`. The client signs the negotiated URL and keeps the original idempotency key. The local integration requires a matching Customer checkout and a test platform profile that offers Ask.
+
+The protocol adapter restores the Host key reference before checking whether a Session or DPoP proof may start. PAP checks the policy and any one-time permit on both sides of signing lease validation before each resource signature and dispatch. The built-in transport repeats this after DNS resolution. If either the state lock or cooldown lock is busy, PAP releases any acquired lock and repeats authorization after waiting. It then checks live state, pending and committed 429 records, and cancellation synchronously before starting HTTP. The Host exposes separate asynchronous checks, so a revocation after the last check of an individual permission cannot be guaranteed to stop a request.
+
+The built-in HTTPS client uses separate timeouts for the signing preflight and for DNS through the HTTP response, each 10 seconds by default. A timeout or cancellation while waiting for a Host check or retrying a lock releases any reserved HTTPS slot. Late checks cannot start a request. Before launch the business result is `not_sent`. After launch, cancellation or timeout without a response leaves delivery `unknown`.
+
+A cancelled delegation attempt saves recovery state before releasing the store. If the Host has not returned a key handle, a retry reuses the reserved creation operation. Once a handle is known, an interrupted issuance leaves it pending retirement before another key can be created. Host operations already underway may finish locally. Their late results cannot trigger a business send.
+
+Failed issuance and rotation both persist pending retirements before asking the Host to retire a key. A successful Host response, even after cancellation, writes an empty private `pap-retired-*` receipt outside the state lock. Its name authenticates the identity namespace, subject, handle, generation, purpose and key thumbprint with an HMAC. The next state transaction checks the receipt and removes it only after the encrypted state commit. Recovery also removes stale receipts. A missing key or a lost Host response does not establish retirement. If the Host retired a key but no success reached durable storage, replacement stays blocked until retirement can be verified.
+
+The built-in transport releases the state lock after Ask dispatch and checks the session, delegation, lease and company again before delivering the reply. Other operations and custom transports without a dispatch signal retain serialization through the response.
+
+Authorized business consumers read `askBinding` on the `ask_business` entry from `operations()`. Pass that value as the top-level `expectedAskBinding` to `request()` on the first attempt and every retry. PAP checks it locally and omits it from the merchant request. If the selected session or its generation changes, ask the user for a new question. Never retry the old turn with a replacement binding.
+
+When validating a store, a business consumer can also pass the company’s `discoveryGeneration` from `status()` as `expectedAskDiscoveryGeneration` alongside the binding. PAP checks this local value before approval and again before dispatch. If discovery changes, validate the store again before asking. An Ask rate limit still applies to other calls on the same company and resource even if rediscovery drops Ask.

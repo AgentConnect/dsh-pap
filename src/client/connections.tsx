@@ -24,7 +24,7 @@ export function PapConnections({controller}:{controller:PapSettingsController}) 
       const {sessionRef,scopes,anonymousSessionRef}=operation.reauthorization;
       return <div key={operation.operationRef}>
         <p>{view.status.companies.find(company=>company.companyRef===operation.companyRef)?.name??'PAP 服务'} · {operation.method} {operation.path}{scopes.length?` · ${scopes.join('、')}`:''}</p>
-        <p>协议更新后需要重新允许该操作。</p>
+        <p>连接或协议已变更，请重新允许该操作。</p>
         {anonymousSessionRef?<>
           <p>这个操作使用过匿名连接。继续将创建新的匿名身份。</p>
           <button disabled={busy} onClick={()=>void controller.execute({action:'operation/restart-anonymous',operationRef:operation.operationRef,previousSessionRef:anonymousSessionRef})}>新建匿名连接并重新允许 {operation.method} {operation.path}</button>

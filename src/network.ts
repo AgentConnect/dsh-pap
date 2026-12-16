@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { HttpResponse, HttpTransport } from './types.js';
 import { PapError, requirePap } from './errors.js';
 import { strictJson } from './strict-json.js';
-import { httpsUrl } from './util.js';
+import { httpsUrl, waitForGuard } from './util.js';
 
 const fakeIpv4 = new BlockList();
 fakeIpv4.addSubnet('198.18.0.0', 15, 'ipv4');
@@ -97,35 +97,42 @@ async function resolveFakeIp(host: string, signal: AbortSignal): Promise<{ addre
   return resolved;
 }
 
+// The callback starts the request synchronously. Its response may arrive much later.
+type DispatchGate = (start: () => void, signal?: AbortSignal) => Promise<void>;
+
 export class SafeHttpsTransport implements HttpTransport {
   private active = 0;
   constructor(private readonly options: SafeHttpsOptions = {}) {}
-  request(value: string, options: Parameters<HttpTransport['request']>[1] = {}): Promise<HttpResponse> {
-    return this.send(value, options, false);
+  get timeoutMs() { return this.options.timeoutMs ?? 10000; }
+  request(value: string, options: Parameters<HttpTransport['request']>[1] = {}, gate?: DispatchGate): Promise<HttpResponse> {
+    return this.send(value, options, false, gate);
   }
 
-  requestOrderPdf(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>): Promise<HttpResponse> {
-    return this.send(value, options, true);
+  requestOrderPdf(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, gate?: DispatchGate): Promise<HttpResponse> {
+    return this.send(value, options, true, gate);
   }
 
-  private async send(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, orderPdf: boolean): Promise<HttpResponse> {
+  // Resolve the dispatch barrier only once the request has been handed to HTTPS.
+  requestAsk(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, dispatched: () => void, gate?: DispatchGate) {
+    return this.send(value, options, false, gate, dispatched);
+  }
+
+  private async send(value: string, options: NonNullable<Parameters<HttpTransport['request']>[1]>, orderPdf: boolean, gate?: DispatchGate, askDispatched?: () => void): Promise<HttpResponse> {
     const url = httpsUrl(value);
     requirePap(url.href.length <= 8192 && Buffer.byteLength(options.body ?? '') <= (this.options.maxRequestBytes ?? 1024 * 1024), 'unsafe_destination');
     requirePap(Object.keys(options.headers ?? {}).length <= 64 && Object.entries(options.headers ?? {}).every(([key,value]) => key.length + value.length <= 131072 && !/[\r\n]/.test(key + value)), 'unsafe_destination');
-    requirePap(!options.signal?.aborted, 'request_uncertain');
+    requirePap(!options.signal?.aborted, gate ? 'disconnected' : 'request_uncertain');
     requirePap(this.active < (this.options.maxConcurrent ?? 8), 'rate_limited');
     this.active++;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.options.timeoutMs ?? 10000);
-    const abort = () => controller.abort();
+    const timeout = setTimeout(() => controller.abort(new PapError(gate ? 'request_not_sent' : 'request_uncertain')), this.timeoutMs);
+    const abort = () => controller.abort(new PapError(gate ? 'disconnected' : 'request_uncertain'));
     options.signal?.addEventListener('abort', abort, { once: true });
     try {
       const host = url.hostname.replace(/^\[|\]$/g, '');
       const lookup = this.options.lookup ?? (async (name: string) => dnsLookup(name, { all: true, verbatim: true }));
-      let addresses = await Promise.race([
-        isIP(host) ? Promise.resolve([{ address: host, family: isIP(host) }]) : lookup(host),
-        new Promise<never>((_, reject) => controller.signal.addEventListener('abort', () => reject(new PapError('request_uncertain')), { once: true })),
-      ]);
+      let addresses = await waitForGuard(controller.signal, () =>
+        isIP(host) ? Promise.resolve([{ address: host, family: isIP(host) }]) : lookup(host));
       requirePap(addresses.length > 0 && addresses.length <= 32, 'unsafe_destination');
       const allowPrivate = this.options.privateOrigins?.includes(url.origin) === true;
       const name = dnsName(host);
@@ -135,10 +142,11 @@ export class SafeHttpsTransport implements HttpTransport {
         requirePap(addresses.length > 0 && addresses.length <= 32, 'unsafe_destination');
       }
       requirePap(allowPrivate || addresses.every(item => isPublicAddress(item.address)), 'unsafe_destination');
-      requirePap(!controller.signal.aborted && !options.signal?.aborted, 'request_uncertain');
+      controller.signal.throwIfAborted();
       // Resolution is pinned to this connection. The HTTP stack never resolves the host again.
       const address = addresses[0]!;
-      return await new Promise<HttpResponse>((resolve, reject) => {
+      const launch = (resolve: (reply: HttpResponse) => void, reject: (reason: Error) => void) => {
+        requirePap(!controller.signal.aborted && !options.signal?.aborted, 'request_not_sent');
         const request = https.request(url, {
           method: options.method ?? 'GET', headers: { ...options.headers, host: url.host }, signal: controller.signal,
           ca: this.options.ca, agent: false,
@@ -148,6 +156,18 @@ export class SafeHttpsTransport implements HttpTransport {
             else callback(null, address.address, address.family);
           }) as never,
         }, response => {
+          const finish = (body: Buffer) => resolve({
+            status: response.statusCode ?? 0, body, url: url.href,
+            headers: Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key, Array.isArray(value) ? value.join(', ') : value ?? ''])),
+          });
+          response.on('error', () => reject(new PapError('request_uncertain')));
+          // Ask never delivers a 429 body. Make the cooldown effective even if
+          // the merchant stalls or disconnects after sending Retry-After.
+          if (askDispatched && response.statusCode === 429) {
+            finish(Buffer.alloc(0));
+            response.destroy();
+            return;
+          }
           const maxBytes = orderPdf && response.statusCode === 200 && response.headers['content-type']?.split(';')[0] === 'application/pdf'
             ? orderPdfMaxBytes : this.options.maxBytes ?? 1024 * 1024;
           const chunks: Buffer[] = []; let bytes = 0;
@@ -156,15 +176,23 @@ export class SafeHttpsTransport implements HttpTransport {
             if (bytes > maxBytes) { response.destroy(); reject(new PapError('request_uncertain')); }
             else chunks.push(chunk);
           });
-          response.on('error', () => reject(new PapError('request_uncertain')));
-          response.on('end', () => resolve({
-            status: response.statusCode ?? 0, body: Buffer.concat(chunks), url: url.href,
-            headers: Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key, Array.isArray(value) ? value.join(', ') : value ?? ''])),
-          }));
+          response.on('end', () => finish(Buffer.concat(chunks)));
         });
         request.on('error', () => reject(new PapError('request_uncertain')));
         if (options.body !== undefined) request.write(options.body);
         request.end();
+        askDispatched?.();
+      };
+      return await new Promise<HttpResponse>((resolve, reject) => {
+        if (!gate) return launch(resolve, reject);
+        // While the gate waits there is no ClientRequest to receive cancellation.
+        // Once launched, only the HTTPS response can settle an uncertain send.
+        const stop = () => reject(controller.signal.reason);
+        controller.signal.addEventListener('abort', stop, { once: true });
+        void gate(() => {
+          controller.signal.removeEventListener('abort', stop);
+          launch(resolve, reject);
+        }, controller.signal).catch(reject);
       });
     } finally {
       clearTimeout(timeout); options.signal?.removeEventListener('abort', abort); this.active--;

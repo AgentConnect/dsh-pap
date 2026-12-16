@@ -5,6 +5,7 @@ import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import type { Binding, HttpTransport, IdentityRef, PapState, ProductOperationApproval, Operation } from './types.js';
 import type { CallbackHandoff, HostSecretStore } from './host.js';
 import { PapClient } from './client.js';
+import { resourceCooldownKey } from './cooldown.js';
 import { ProtocolIdentityHost, type ProtocolIdentityClient } from './protocol-adapter.js';
 import { SafeHttpsTransport } from './network.js';
 import { PapError, requirePap, type PapAuthHint } from './errors.js';
@@ -12,9 +13,9 @@ import { KeyringSecretStore } from './keyring.js';
 import { FileSecretStore, syncDirectory } from './file-secrets.js';
 import { DeviceCallbackHandoff } from './callback-handoff.js';
 import { PAP_CONSUMER, PAP_MANAGER, PAP_TOOLS, identityReferenceSchema, managementRequestSchema, operationRequestSchema, type PapHostConsumer, type PapManagementRequest, type ProductResult, type PapRequestTrace } from './product-api.js';
-import { assertApproval, operationRef, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
+import { assertApproval, matchesOperationSession, operationSession, operationRef, retiredAnonymousAsk, findOperation, prepareOperation, prepareDiscoveredOperation, privateValues, publicOperations, publicResponse, sanitizePublicValue } from './product-operations.js';
 import { httpsUrl, id, matchesNegotiatedSession, sha256 } from './util.js';
-import { isUcpRead } from './ucp.js';
+import { isUcpAsk, isUcpRead } from './ucp.js';
 import { strictJson } from './strict-json.js';
 import { CredentialHistory } from './credential-history.js';
 import { PapConsentPending, waitForConsent, type DomainOperationConsumer, type ConsentDecision } from './domain-consent.js';
@@ -232,12 +233,12 @@ export class PapService extends Service {
     if(state.product?.operations[reference]?.scopes.length)classification.extraPermissions=true;
     return targets.policy.evaluate(targets.target(company),{url:url??route.template,...classification});
   }
-  private async catalog(enabledOnly: boolean, check: () => void, management = false): Promise<object[]> {
+  private async catalog(enabledOnly: boolean, check: () => void, management = false, business = false): Promise<object[]> {
     check(); const engine = await this.engine(); const state = await engine.store.read();
     check(); this.assertCurrentEngine(engine); await (await this.consumer()).assertActive(); check(); this.assertCurrentEngine(engine);
-    if(!this.config.autoConnect)return this.publicValue(state,publicOperations(state, enabledOnly, management)) as object[];
+    if(!this.config.autoConnect)return this.publicValue(state,publicOperations(state, enabledOnly, management, business)) as object[];
     const operations=[];
-    for(const raw of publicOperations(state, false, management)) {
+    for(const raw of publicOperations(state, false, management, business)) {
       const entry=raw as {operationRef:string;blocked:boolean;unavailableReason?:string};
       const {company}=findOperation(state,entry.operationRef);
       if(!company.discoveryOrigin){
@@ -302,7 +303,7 @@ export class PapService extends Service {
         const companyRef = subject?.companyRef;
         const company = companyRef && state.companies[companyRef];
         return { sessionRef: value.ref, ...(companyRef ? { companyRef } : {}), ...(businessMetadata?{generation:value.generation}:{}),
-          ...(company && value.protocolVersion !== company.protocolVersion ? { staleVersion:true } : {}),
+          ...(company && !matchesNegotiatedSession(value, company) ? { staleVersion:true } : {}),
           ...(includeManagementHints && subject?.mode === 'anonymous' ? { anonymous:true } : {}),
           connected: value.connected, account: Boolean(value.accountSlot), ...(value.accountSlot ? { accountSlot: value.accountSlot } : {}) };
       }),
@@ -355,7 +356,7 @@ export class PapService extends Service {
         return run;
       }),
       status: () => this.runPublic(async () => { check(); const result = await this.getStatus(false,business); check(); return result; }),
-      operations: () => this.runPublic(() => this.catalog(!this.config.autoConnect, check)),
+      operations: () => this.runPublic(() => this.catalog(!this.config.autoConnect, check, false, business)),
       request: async (input, signal, onProgress) => {
         const trace: PapRequestTrace = {phase:'prepare',businessRequest:'not_sent'};
         const result = await this.runPublic(async () => {
@@ -363,8 +364,12 @@ export class PapService extends Service {
         requirePap(business || parsed.data.checkoutConfirmation === undefined, 'permission_denied');
         const engine = await this.engine(); const pin = this.credentialHistory.begin();
         try {
-        const snapshot = await engine.store.read(); requirePap(snapshot.credentialVault?.completeness==='complete','credential_history_incomplete');
+        const snapshot = parsed.data.expectedAskBinding ? await engine.store.askSnapshot() : await engine.store.read();
+        requirePap(snapshot.credentialVault?.completeness==='complete','credential_history_incomplete');
         const { company, route } = findOperation(snapshot, parsed.data.operationRef);
+        // Business clients receive a binding from operations(). A missing pin
+        // cannot distinguish a fresh question from a retry on a new session.
+        if (business && isUcpAsk(route)) requirePap(parsed.data.expectedAskBinding, 'state_conflict');
         const pdf = business && route.operationId === 'commerce.orders.file';
         requirePap(!pdf || isOrderPdfRoute(route) && /^[a-f0-9]{64}$/.test(parsed.data.path?.sha256 ?? ''), 'permission_denied');
         const domain=this.config.autoConnect===true;
@@ -407,6 +412,10 @@ export class PapService extends Service {
         };
         await assertPolicy();
         checkRequest(); this.credentialHistory.assertUsable();
+        if (parsed.data.expectedAskBinding) {
+          assertOperation(snapshot);
+          engine.checkCooldown(snapshot, resourceCooldownKey(company.companyId, route.resource));
+        }
         const sentSecrets = new Set(privateValues(snapshot));
         if (operationsKey) {
           requirePap(!this.operationsInFlight.has(operationsKey), 'state_conflict');
@@ -428,7 +437,19 @@ export class PapService extends Service {
               }
             },
             ...(operationsApproval ? { operationsApproval } : {}),
-            assertAllowed: state => { checkRequest(); this.credentialHistory.assertUsable(); assertOperation(state); },
+            ...(parsed.data.expectedAskBinding ? {singleOperation:true} : {}),
+            assertAllowed: state => {
+              checkRequest(); this.credentialHistory.assertUsable(); assertOperation(state);
+              if (parsed.data.expectedAskBinding) {
+                // A fresh discovery invalidates the store check before dispatch.
+                // In-flight replies already have their own metadata and session checks.
+                if (!businessResponseReceived && parsed.data.expectedAskDiscoveryGeneration !== undefined) {
+                  requirePap(state.companies[company.ref]?.generation === parsed.data.expectedAskDiscoveryGeneration, 'state_conflict');
+                }
+                const live = state.sessions[prepared.approval.sessionRef];
+                requirePap(live && live.generation === session?.generation, 'state_conflict');
+              }
+            },
             ...((admission||assertConsent)?{assertConsent:async()=>{await assertPolicy();await assertConsent?.();},singleOperation:needsConsent||!['GET','HEAD'].includes(route.method)||effect!=='read'}:{}),
             captureSecrets: (values, credentials) => { for (const value of values) sentSecrets.add(value); if (credentials) this.credentialHistory.observe(credentials); this.credentialHistory.assertUsable(); },
           });
@@ -540,9 +561,10 @@ export class PapService extends Service {
     requirePap(!state.product?.disabled?.includes(input.operationRef), 'permission_denied');
     const { company, route } = findOperation(state, input.operationRef);
     const existing = state.product?.operations[input.operationRef];
+    // Ask dispatch must never fall back to a different public identity.
+    if (isUcpAsk(route)) requirePap(existing, 'operation_reauthorization_required');
     if (existing) assertApproval(state, input.operationRef, existing);
-    const session = existing ? state.sessions[existing.sessionRef] : Object.values(state.sessions).find(value => value.connected && !value.accountSlot
-      && state.subjects[value.subjectRef]?.companyRef === company.ref && matchesNegotiatedSession(value, company));
+    const session = operationSession(state, company, existing);
     requirePap(session?.connected, 'disconnected');
     const approval: ProductOperationApproval = existing ?? {companyRef:company.ref, method:route.method, template:route.template,
       resource:route.resource, sessionRef:session.ref, scopes:[], generation:state.generation};
@@ -646,15 +668,21 @@ export class PapService extends Service {
     await engine.store.transaction(state => {
       check(); this.assertCurrentEngine(engine);
       const storedSession = state.sessions[sessionRef]; requirePap(storedSession?.connected, 'disconnected');
-      if (storedSession.autoReadConfigured) return; // Preserve explicit operation disables on repeated discovery.
+      // A compatible session can gain Ask after the first discovery.
+      const configured = storedSession.autoReadConfigured;
       storedSession.autoReadConfigured = true;
       const current = state.companies[company.companyRef]; requirePap(current, 'discovery_failed');
+      if (configured && !current.routes.some(isUcpAsk)) return;
       for (const raw of publicOperations(state)) {
-        const operation = raw as { companyRef: string; operationRef: string; method: string };
-        if (operation.companyRef !== company.companyRef) continue;
+        const operation = raw as { companyRef: string; operationRef: string; operationId?: string };
+        if (operation.companyRef !== company.companyRef || (configured && operation.operationId !== 'ask_business')) continue;
         const { route } = findOperation(state, operation.operationRef);
+        if (configured && !isUcpAsk(route)) continue;
         if (!isUcpRead(route) && (!['GET','HEAD'].includes(route.method) || route.requiresConsent)) continue;
         const prior = state.product?.operations[operation.operationRef];
+        // A new session may bootstrap Ask, but only the owner can replace an
+        // existing Ask approval (including a disconnected or stale session).
+        if (prior && isUcpAsk(route)) continue;
         const priorSession = prior && state.sessions[prior.sessionRef];
         if (state.product?.disabled?.includes(operation.operationRef) ||
           prior && (prior.scopes.length || priorSession?.accountSlot || priorSession?.subjectRef !== storedSession.subjectRef)) continue;
@@ -683,12 +711,14 @@ export class PapService extends Service {
     if (input.action === 'operation/enable') return engine.store.transaction(state => {
       check(); const { company, route } = findOperation(state, input.operationRef); const session = state.sessions[input.sessionRef];
       requirePap(session?.connected && state.subjects[session.subjectRef]?.companyRef === company.ref, 'permission_denied');
-      requirePap(session.protocolVersion === company.protocolVersion, 'operation_reauthorization_required');
+      requirePap(matchesOperationSession(session, company, route), 'operation_reauthorization_required');
       const scopes = [...new Set(input.scopes ?? [])].sort();
       requirePap(scopes.every(scope => company.scopes.includes(scope)) && (session.accountSlot || scopes.length === 0), 'insufficient_scope');
       const prior = state.product?.operations[input.operationRef];
       const priorSession = prior && state.sessions[prior.sessionRef];
-      if (prior && priorSession && priorSession.protocolVersion !== company.protocolVersion) {
+      if (prior && retiredAnonymousAsk(state, company, route, prior)) {
+        requirePap(state.subjects[session.subjectRef]?.mode === 'anonymous' && !scopes.length, 'permission_denied');
+      } else if (prior && priorSession && !matchesOperationSession(priorSession, company, route)) {
         requirePap(session.subjectRef === priorSession.subjectRef && session.accountSlot === priorSession.accountSlot &&
           scopes.length === prior.scopes.length && scopes.every(scope => prior.scopes.includes(scope)), 'permission_denied');
         requirePap(matchesNegotiatedSession(session, company), 'operation_reauthorization_required');

@@ -2,6 +2,21 @@ import { createHash, randomBytes } from 'node:crypto';
 import { strictJson } from './strict-json.js';
 import { PapError, requirePap } from './errors.js';
 import type { Company, HttpResponse, JsonObject, KeyScope, Session, Subject } from './types.js';
+// Host APIs cannot always interrupt native work. Stop waiting at the deadline
+// and never let a late result resume the caller's admission sequence.
+export async function waitForGuard<T>(signal: AbortSignal | undefined, guard: () => Promise<T>): Promise<T> {
+  if (!signal) return guard();
+  signal.throwIfAborted();
+  let stop!: () => void;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      stop = () => reject(signal.reason);
+      signal.addEventListener('abort', stop, { once: true });
+      guard().then(resolve, reject);
+    });
+  } finally { signal.removeEventListener('abort', stop); }
+}
+
 export const id = (prefix: string) => `${prefix}_${randomBytes(24).toString('base64url')}`;
 export const sha256 = (value: string | Uint8Array) => createHash('sha256').update(value).digest('base64url');
 export const sha256Hex = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');

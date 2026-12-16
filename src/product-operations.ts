@@ -1,11 +1,11 @@
 import { PapError, requirePap } from './errors.js';
 import { httpsUrl, htu, matchesNegotiatedSession, sha256, sha256Hex } from './util.js';
-import { isUcpRead, supportsFrontviaConfirmation } from './ucp.js';
+import { isUcpAsk, isUcpRead, supportsFrontviaConfirmation } from './ucp.js';
 import { FRONTVIA_CONFIRMATION_HEADER } from './frontvia-checkout.js';
 import { strictJson } from './strict-json.js';
 import { orderPdfMaxBytes } from './network.js';
 import { isOperationsRoute } from './operations-approval.js';
-import type { Company, HttpResponse, Operation, PapState, ProductOperationApproval, Route } from './types.js';
+import type { Company, HttpResponse, Operation, PapState, ProductOperationApproval, Route, Session } from './types.js';
 import type { PapOperationRequest } from './product-api.js';
 
 export function operationRef(company: Company, route: Route): string {
@@ -21,18 +21,51 @@ export function findOperation(state: PapState, reference: string): { company: Co
   }
   throw new PapError('unsafe_destination');
 }
-export function publicOperations(state: PapState, enabledOnly = false, management = false): object[] {
+// Resolve the same approval or implicit public session for discovery and dispatch.
+export function operationSession(state: PapState, company: Company, approval?: ProductOperationApproval) {
+  return approval ? state.sessions[approval.sessionRef] : Object.values(state.sessions).find(session =>
+    session.connected && !session.accountSlot && state.subjects[session.subjectRef]?.companyRef === company.ref &&
+    matchesNegotiatedSession(session, company));
+}
+
+function supportsAsk(session: Session, company: Company): boolean {
+  return session.connected && !session.accountSlot && session.extensions?.ucp === '1' && matchesNegotiatedSession(session, company);
+}
+
+export function matchesOperationSession(session: Session, company: Company, route: Route): boolean {
+  return isUcpAsk(route) ? supportsAsk(session, company) : session.protocolVersion === company.protocolVersion;
+}
+
+function askBinding(state: PapState, company: Company, reference: string, approval?: ProductOperationApproval) {
+  if (!approval) return;
+  const session = operationSession(state, company, approval);
+  if (!session || !supportsAsk(session, company)) return;
+  return sha256Hex(JSON.stringify([reference, session.ref, session.generation]));
+}
+
+// Disconnect erases the anonymous subject, but its approval must still block
+// implicit dispatch until the owner explicitly chooses a fresh anonymous Ask.
+export function retiredAnonymousAsk(state: PapState, company: Company, route: Route, approval: ProductOperationApproval): boolean {
+  const old = state.sessions[approval.sessionRef];
+  return isUcpAsk(route) && approval.companyRef === company.ref && !approval.scopes.length &&
+    !!old && !old.connected && !old.accountSlot && !state.subjects[old.subjectRef];
+}
+
+export function publicOperations(state: PapState, enabledOnly = false, management = false, business = false): object[] {
   const entries: object[] = [];
   let schemaBytes=0;
   for (const company of Object.values(state.companies)) for (const route of company.routes) {
     if (!supported(company, route)) continue;
     const reference = operationRef(company, route); const approval = state.product?.operations[reference];
     const session = approval && state.sessions[approval.sessionRef];
-    const staleVersion = Boolean(session && session.protocolVersion !== company.protocolVersion);
-    if (enabledOnly && (!approval || staleVersion)) continue;
+    const retired = approval && retiredAnonymousAsk(state, company, route, approval);
+    const needsReauthorization = Boolean(retired || (!session && isUcpAsk(route)) || (session && !matchesOperationSession(session, company, route)));
+    if (enabledOnly && (!approval || needsReauthorization)) continue;
     const subject = session && state.subjects[session.subjectRef];
     let reauthorization: { scopes: string[]; sessionRef?: string; anonymousSessionRef?: string } | undefined;
-    if (management && staleVersion && session && approval && subject?.companyRef === company.ref) {
+    if (management && retired && session) {
+      reauthorization = { scopes: [], anonymousSessionRef: session.ref };
+    } else if (management && needsReauthorization && session && approval && subject?.companyRef === company.ref) {
       if (subject.mode === 'anonymous') {
         if (session.connected) reauthorization = { scopes: [], anonymousSessionRef: session.ref };
       } else {
@@ -44,12 +77,13 @@ export function publicOperations(state: PapState, enabledOnly = false, managemen
     const bytes=route.bodySchema===undefined?0:Buffer.byteLength(JSON.stringify(route.bodySchema));
     const includeSchema=route.bodySchema!==undefined&&bytes<=32768&&schemaBytes+bytes<=262144;
     if(includeSchema)schemaBytes+=bytes;
-    entries.push({ operationRef: reference, companyRef: company.ref, method: route.method, channel: route.channel, path: new URL(route.template).pathname.replace(/%7b/gi, '{').replace(/%7d/gi, '}'),
+    const binding = business && isUcpAsk(route) && askBinding(state, company, reference, approval);
+    entries.push({ ...(binding ? {askBinding:binding} : {}), operationRef: reference, companyRef: company.ref, method: route.method, channel: route.channel, path: new URL(route.template).pathname.replace(/%7b/gi, '{').replace(/%7d/gi, '}'),
       ...(route.operationId?{operationId:route.operationId}:{}),...(includeSchema?{bodySchema:route.bodySchema}:route.bodySchemaUnavailable||route.bodySchema!==undefined?{bodySchemaUnavailable:true}:{}),
       pathParameters: [...route.template.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)].map(x => x[1]),
       queryParameters: (route.parameters ?? []).filter(x => x.in === 'query').map(x => ({ name: x.name, required: x.required })),
-      enabled: Boolean(approval) && !staleVersion, account: Boolean(session?.accountSlot),
-      ...(staleVersion ? { unavailableReason: 'operation_reauthorization_required' } : {}),
+      enabled: Boolean(approval) && !needsReauthorization, account: Boolean(session?.accountSlot),
+      ...(needsReauthorization ? { unavailableReason: 'operation_reauthorization_required' } : {}),
       ...(reauthorization ? { reauthorization } : {}),
       requiresApproval: !isUcpRead(route) && (!['GET','HEAD'].includes(route.method) || Boolean(route.requiresConsent)),
       ...(isOperationsRoute(company, route) ? { approvalProtocol: 'pap-operations-v3' } : {}),
@@ -64,7 +98,7 @@ export function assertApproval(state: PapState, reference: string, expected: Pro
   requirePap(company.ref === current.companyRef && route.method === current.method && route.template === current.template && route.resource === current.resource, 'permission_denied');
   const session = state.sessions[current.sessionRef]; const subject = session && state.subjects[session.subjectRef];
   requirePap(session && subject?.companyRef === company.ref, 'disconnected');
-  requirePap(session.protocolVersion === company.protocolVersion, 'operation_reauthorization_required');
+  requirePap(matchesOperationSession(session, company, route), 'operation_reauthorization_required');
   requirePap(session.connected, 'disconnected');
 }
 export function prepareOperation(state: PapState, input: PapOperationRequest): { operation: Operation; approval: ProductOperationApproval } {
@@ -75,6 +109,12 @@ export function prepareOperation(state: PapState, input: PapOperationRequest): {
 /** Exact transient approval from the Host consent path; never persists a route permission. */
 export function prepareDiscoveredOperation(state: PapState, input: PapOperationRequest, approval: ProductOperationApproval): { operation: Operation; approval: ProductOperationApproval } {
   const { company, route } = findOperation(state, input.operationRef);
+  if (input.expectedAskDiscoveryGeneration !== undefined) {
+    requirePap(input.expectedAskBinding && input.expectedAskDiscoveryGeneration === company.generation, 'state_conflict');
+  }
+  if (input.expectedAskBinding !== undefined) {
+    requirePap(isUcpAsk(route) && input.expectedAskBinding === askBinding(state, company, input.operationRef, approval), 'state_conflict');
+  }
   const confirmation = input.checkoutConfirmation;
   requirePap(confirmation === undefined || supportsFrontviaConfirmation(company, route), 'permission_denied');
   const pathNames = [...route.template.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)].map(x => x[1]!);
